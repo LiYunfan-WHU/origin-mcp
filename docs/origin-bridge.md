@@ -228,6 +228,18 @@ available. Set `ORIGIN_MCP_REQUIRE_WRITE_LEASE=1` in both MCP launch
 configurations after Codex and Claude Code have adopted the acquire/release
 workflow. Strict mode rejects every unleased write.
 
+Project identity reports separate availability flags for the saved OPJ/OPJU
+path and the Project Explorer root. `project_identity_available` remains a
+compatibility summary indicating that at least one identity dimension exists.
+Use `project_path_available` when a workflow requires a saved file path, and
+`project_identity_complete` when both path and root are required.
+
+On Origin 2025, the bridge resolves the saved project path through Origin's
+project-folder, project-name, and project-extension string registers, then
+checks that the resulting OPJ/OPJU exists. `project_path_source` records which
+runtime surface supplied the path. A requested lease path never substitutes for
+an unavailable observed path.
+
 ## Background Tasks
 
 Use background tasks for operations that may take longer than a normal MCP tool

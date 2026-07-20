@@ -192,3 +192,4 @@ Figure 2 现场需求原文位于：
 
 1. `docs/agentic/origin-mcp-multi-client-coordination-design.md`
 2. `docs/agentic/origin-mcp-stale-listener-regression-2026-07-20.md`
+3. `docs/agentic/origin-mcp-project-path-identity-regression-2026-07-20.md`

@@ -32,6 +32,7 @@ class _LifecycleMixin(_OriginClientBase):
 
         op = self.op
         project_path: str | None = None
+        project_path_source: str | None = None
         for name in ("project_path", "project_file", "file_name", "filename", "fname"):
             value = getattr(op, name, None)
             try:
@@ -46,7 +47,13 @@ class _LifecycleMixin(_OriginClientBase):
                     project_path = str(candidate.resolve())
                 except OSError:
                     project_path = str(candidate)
+                project_path_source = f"originpro.{name}"
                 break
+
+        if project_path is None:
+            project_path = self._project_path_from_origin_registers(op)
+            if project_path is not None:
+                project_path_source = "originpro.path('p')+%G+%@Q"
 
         project_root: str | None = None
         try:
@@ -99,7 +106,35 @@ class _LifecycleMixin(_OriginClientBase):
             **fingerprint_payload,
             "project_fingerprint": fingerprint,
             "project_identity_available": bool(project_path or project_root),
+            "project_path_available": bool(project_path),
+            "project_root_available": bool(project_root),
+            "project_identity_complete": bool(project_path and project_root),
+            "project_path_source": project_path_source,
         }
+
+    @staticmethod
+    def _project_path_from_origin_registers(op: Any) -> str | None:
+        """Resolve the saved OPJ/OPJU from Origin's documented string registers."""
+
+        path_getter = getattr(op, "path", None)
+        string_getter = getattr(op, "get_lt_str", None)
+        if not callable(path_getter) or not callable(string_getter):
+            return None
+        try:
+            folder = str(path_getter("p") or "").strip()
+            stem = str(string_getter("%G") or "").strip()
+            extension = str(string_getter("%@Q") or "").strip().lstrip(".")
+        except Exception:
+            return None
+        if not folder or not stem or extension.casefold() not in {"opj", "opju"}:
+            return None
+        candidate = Path(folder).expanduser() / f"{stem}.{extension}"
+        try:
+            if not candidate.is_file():
+                return None
+            return str(candidate.resolve())
+        except OSError:
+            return None
 
     def capabilities(
         self,

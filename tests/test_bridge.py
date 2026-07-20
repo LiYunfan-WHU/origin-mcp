@@ -1566,3 +1566,37 @@ def test_project_lease_allows_normal_fingerprint_changes_for_same_opju() -> None
         },
         strict=True,
     )
+
+
+def test_project_lease_rejects_explicit_path_when_origin_path_is_unavailable() -> None:
+    leases = ProjectLeaseManager()
+
+    with pytest.raises(OriginOperationError) as excinfo:
+        leases.acquire(
+            client_id="codex",
+            client_name="Codex",
+            project_path=r"D:\work\figure.opju",
+            identity={"project_path": None, "project_root": "/figure/"},
+        )
+
+    assert excinfo.value.error_code == "project_identity_unavailable"
+
+
+def test_project_lease_rejects_write_when_observed_project_path_disappears() -> None:
+    leases = ProjectLeaseManager()
+    acquired = leases.acquire(
+        client_id="codex",
+        client_name="Codex",
+        identity={"project_path": r"D:\work\figure.opju"},
+    )["lease"]
+
+    with pytest.raises(OriginOperationError) as excinfo:
+        leases.authorize_write(
+            client_id="codex",
+            lease_token=acquired["lease_token"],
+            fencing_token=acquired["fencing_token"],
+            identity={"project_path": None, "project_root": "/figure/"},
+            strict=True,
+        )
+
+    assert excinfo.value.error_code == "project_identity_unavailable"

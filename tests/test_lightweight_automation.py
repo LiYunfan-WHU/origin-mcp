@@ -255,6 +255,68 @@ def test_project_identity_uses_lightweight_file_metadata(tmp_path: Path) -> None
     assert identity["dirty"] is True
     assert identity["size_bytes"] == 7
     assert identity["project_fingerprint"]
+    assert identity["project_path_available"] is True
+    assert identity["project_root_available"] is True
+    assert identity["project_identity_complete"] is True
+    assert identity["project_path_source"] == "originpro.project_path"
+
+
+def test_project_identity_uses_origin_project_string_registers(tmp_path: Path) -> None:
+    project_path = tmp_path / "saved-project.opju"
+    project_path.write_bytes(b"project")
+
+    class FakeOp:
+        @staticmethod
+        def path(kind: str) -> str:
+            assert kind == "p"
+            return str(tmp_path)
+
+        @staticmethod
+        def get_lt_str(register: str) -> str:
+            return {"%G": "saved-project", "%@Q": "opju"}[register]
+
+        class pe:
+            @staticmethod
+            def root_folder() -> SimpleNamespace:
+                return SimpleNamespace(path="/saved-project/")
+
+    client = OriginClient()
+    client._op = FakeOp()
+
+    identity = client.project_identity()
+
+    assert identity["project_path"] == str(project_path.resolve())
+    assert identity["project_path_source"] == "originpro.path('p')+%G+%@Q"
+    assert identity["project_identity_complete"] is True
+
+
+def test_project_identity_does_not_invent_missing_registered_project_file(
+    tmp_path: Path,
+) -> None:
+    class FakeOp:
+        @staticmethod
+        def path(_kind: str) -> str:
+            return str(tmp_path)
+
+        @staticmethod
+        def get_lt_str(register: str) -> str:
+            return {"%G": "missing-project", "%@Q": "opju"}[register]
+
+        class pe:
+            @staticmethod
+            def root_folder() -> SimpleNamespace:
+                return SimpleNamespace(path="/missing-project/")
+
+    client = OriginClient()
+    client._op = FakeOp()
+
+    identity = client.project_identity()
+
+    assert identity["project_path"] is None
+    assert identity["project_identity_available"] is True
+    assert identity["project_path_available"] is False
+    assert identity["project_root_available"] is True
+    assert identity["project_identity_complete"] is False
 
 
 def test_project_identity_mismatch_rejects_origin_call() -> None:

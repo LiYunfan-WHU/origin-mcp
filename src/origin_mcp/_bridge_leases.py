@@ -88,7 +88,13 @@ class ProjectLeaseManager:
         )
         now = time.time()
         actual_path = _normalize_project_path(identity.get("project_path"))
-        requested_path = _normalize_project_path(project_path) or actual_path
+        explicit_path = _normalize_project_path(project_path)
+        if explicit_path and actual_path is None:
+            raise OriginOperationError(
+                "The active Origin project path is unavailable; refusing to issue a path lease.",
+                error_code="project_identity_unavailable",
+            )
+        requested_path = explicit_path or actual_path
         if requested_path and actual_path and requested_path != actual_path:
             raise OriginOperationError(
                 "Requested project lease does not match the active Origin project.",
@@ -183,11 +189,17 @@ class ProjectLeaseManager:
                 now,
             )
             actual_path = _normalize_project_path(identity.get("project_path"))
-            if lease.project_path and actual_path and lease.project_path != actual_path:
-                raise OriginOperationError(
-                    "The active Origin project changed after the write lease was issued.",
-                    error_code="project_lease_stale",
-                )
+            if lease.project_path:
+                if actual_path is None:
+                    raise OriginOperationError(
+                        "The active Origin project path is unavailable; refusing leased write.",
+                        error_code="project_identity_unavailable",
+                    )
+                if lease.project_path != actual_path:
+                    raise OriginOperationError(
+                        "The active Origin project changed after the write lease was issued.",
+                        error_code="project_lease_stale",
+                    )
             lease.active_task = active_task
 
     def clear_active_task(self, task_id: str) -> None:
