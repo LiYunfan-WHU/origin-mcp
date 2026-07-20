@@ -305,7 +305,11 @@ class BridgeTaskManager:
             raise OriginOperationError("Task list limit must be at least 1.")
         with self._lock:
             tasks = sorted(
-                self._tasks.values(),
+                (
+                    task
+                    for task in self._tasks.values()
+                    if task.generation in {None, self._generation}
+                ),
                 key=lambda task: task.submitted_at,
                 reverse=True,
             )[: min(limit, 100)]
@@ -634,7 +638,11 @@ class BridgeTaskManager:
             "tasks": [
                 task.as_dict(include_result=False)
                 for task in sorted(
-                    self._tasks.values(),
+                    (
+                        value
+                        for value in self._tasks.values()
+                        if value.generation in {None, self._generation}
+                    ),
                     key=lambda value: value.submitted_at,
                     reverse=True,
                 )[: self._max_tasks]

@@ -557,6 +557,12 @@ def read_bridge_task_snapshot(
             "Origin bridge task snapshot has no valid task list.",
             "bridge_task_snapshot_invalid",
         )
+    current_tasks = [
+        task
+        for task in tasks
+        if isinstance(task, dict)
+        and task.get("generation") in {None, snapshot_generation}
+    ]
     metadata = {
         "source": "snapshot",
         "snapshot_path": str(config.task_snapshot_path) if config.task_snapshot_path else None,
@@ -571,12 +577,12 @@ def read_bridge_task_snapshot(
     if method == "list_tasks":
         limit = max(1, min(int((params or {}).get("limit", 20)), 100))
         return {
-            "tasks": [task for task in tasks if isinstance(task, dict)][:limit],
+            "tasks": current_tasks[:limit],
             **metadata,
         }
     task_id = str((params or {}).get("task_id") or "")
     task = next(
-        (item for item in tasks if isinstance(item, dict) and item.get("task_id") == task_id),
+        (item for item in current_tasks if item.get("task_id") == task_id),
         None,
     )
     if task is None:

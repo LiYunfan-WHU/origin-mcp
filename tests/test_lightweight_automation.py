@@ -86,6 +86,9 @@ def test_task_state_recovery_marks_unfinished_tasks_interrupted(tmp_path: Path) 
     assert recovered["current_step"] == "Interrupted by bridge restart"
     latest_event = json.loads(state_path.read_text(encoding="utf-8").splitlines()[-1])
     assert latest_event["event"] == "interrupted"
+    snapshot = json.loads(snapshot_path.read_text(encoding="utf-8"))
+    assert snapshot["generation"] == "generation-two"
+    assert snapshot["tasks"] == []
 
 
 def test_task_state_log_compacts_to_bounded_checkpoints(tmp_path: Path) -> None:
@@ -204,6 +207,29 @@ def test_task_snapshot_rejects_stale_generation(tmp_path: Path) -> None:
         )
 
     assert excinfo.value.error_code == "origin_bridge_generation_mismatch"
+
+
+def test_task_snapshot_filters_entries_from_previous_generations(tmp_path: Path) -> None:
+    snapshot_path = tmp_path / "tasks.snapshot.json"
+    snapshot_path.write_text(
+        json.dumps(
+            {
+                "generation": "current",
+                "tasks": [
+                    {"task_id": "current-task", "generation": "current"},
+                    {"task_id": "old-task", "generation": "old"},
+                ],
+            }
+        ),
+        encoding="utf-8",
+    )
+
+    result = read_bridge_task_snapshot(
+        OriginBridgeConfig(generation="current", task_snapshot_path=snapshot_path),
+        "list_tasks",
+    )
+
+    assert [task["task_id"] for task in result["tasks"]] == ["current-task"]
 
 
 def test_project_identity_uses_lightweight_file_metadata(tmp_path: Path) -> None:
