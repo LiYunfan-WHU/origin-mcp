@@ -10,6 +10,7 @@ from ._shared import (
     PROFILE_TOOL_NAMES,
     _mcp_tool,
     _ok,
+    _project_expectations,
     _tool_profile,
     _wrap,
     client,
@@ -197,6 +198,9 @@ def origin_bridge_capabilities(
 def origin_bridge_run_labtalk(
     script: str,
     capture_log: bool = True,
+    expected_project_path: str | None = None,
+    expected_project_root: str | None = None,
+    expected_project_fingerprint: str | None = None,
     host: str | None = None,
     port: int | None = None,
     token: str | None = None,
@@ -204,9 +208,17 @@ def origin_bridge_run_labtalk(
 ) -> dict[str, Any]:
     """Execute LabTalk through the Origin GUI bridge."""
 
+    run_params = {"script": script, "capture_log": capture_log}
+    run_params.update(
+        _project_expectations(
+            expected_project_path=expected_project_path,
+            expected_project_root=expected_project_root,
+            expected_project_fingerprint=expected_project_fingerprint,
+        )
+    )
     return _bridge_call(
         "run_labtalk",
-        {"script": script, "capture_log": capture_log},
+        run_params,
         host=host,
         port=port,
         token=token,
@@ -262,6 +274,9 @@ def origin_bridge_open_project(
 @_mcp_tool()
 def origin_bridge_save_project(
     path: str,
+    expected_project_path: str | None = None,
+    expected_project_root: str | None = None,
+    expected_project_fingerprint: str | None = None,
     host: str | None = None,
     port: int | None = None,
     token: str | None = None,
@@ -269,9 +284,17 @@ def origin_bridge_save_project(
 ) -> dict[str, Any]:
     """Save the current Origin project through the Origin GUI bridge."""
 
+    save_params = {"path": path}
+    save_params.update(
+        _project_expectations(
+            expected_project_path=expected_project_path,
+            expected_project_root=expected_project_root,
+            expected_project_fingerprint=expected_project_fingerprint,
+        )
+    )
     return _bridge_call(
         "save_project",
-        {"path": path},
+        save_params,
         host=host,
         port=port,
         token=token,
@@ -558,10 +581,17 @@ def origin_bridge_run_analysis(
     )
 
 
-@_mcp_tool()
+@_mcp_tool(
+    parameter_descriptions={
+        "idempotency_key": (
+            "Optional stable key that makes repeated task submissions return the same task."
+        )
+    }
+)
 def origin_bridge_submit_task(
     method: str,
     params: dict[str, Any] | None = None,
+    idempotency_key: str | None = None,
     host: str | None = None,
     port: int | None = None,
     token: str | None = None,
@@ -569,9 +599,12 @@ def origin_bridge_submit_task(
 ) -> dict[str, Any]:
     """Submit a supported Origin bridge method as a queued background task."""
 
+    submit_params = {"method": method, "params": params or {}}
+    if idempotency_key is not None:
+        submit_params["idempotency_key"] = idempotency_key
     return _bridge_call(
         "submit_task",
-        {"method": method, "params": params or {}},
+        submit_params,
         host=host,
         port=port,
         token=token,

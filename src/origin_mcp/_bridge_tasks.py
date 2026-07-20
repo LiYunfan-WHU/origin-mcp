@@ -1,11 +1,16 @@
 from __future__ import annotations
 
+import hashlib
+import json
+import os
 import queue
+import tempfile
 import threading
 import time
 import uuid
 from collections.abc import Callable
 from dataclasses import dataclass, field
+from pathlib import Path
 from typing import Any
 
 from ._bridge_dispatch import TASKABLE_METHODS, call_origin_method
@@ -14,7 +19,36 @@ from .errors import OriginOperationError
 from .origin_client import OriginClient
 
 DEFAULT_MAX_TASKS = 200
-TERMINAL_TASK_STATUSES = {"completed", "failed", "cancelled"}
+DEFAULT_TASK_STATE_MAX_BYTES = 4 * 1024 * 1024
+MAX_IDEMPOTENCY_KEY_LENGTH = 256
+TERMINAL_TASK_STATUSES = {"completed", "failed", "cancelled", "interrupted"}
+TASK_SNAPSHOT_VERSION = 1
+TASK_SNAPSHOT_DEBOUNCE_SECONDS = 0.25
+
+
+def default_task_state_path() -> Path:
+    configured = os.environ.get("ORIGIN_MCP_BRIDGE_TASK_STATE")
+    if configured:
+        return Path(configured).expanduser()
+    return Path(tempfile.gettempdir()) / "origin-mcp" / "tasks.jsonl"
+
+
+def default_task_snapshot_path(state_path: Path | None = None) -> Path:
+    configured = os.environ.get("ORIGIN_MCP_BRIDGE_TASK_SNAPSHOT")
+    if configured:
+        return Path(configured).expanduser()
+    source = state_path or default_task_state_path()
+    return source.with_name("tasks.snapshot.json")
+
+
+def read_task_snapshot(path: Path | str | None) -> dict[str, Any] | None:
+    if path is None:
+        return None
+    try:
+        data = json.loads(Path(path).expanduser().read_text(encoding="utf-8"))
+    except (OSError, TypeError, ValueError):
+        return None
+    return data if isinstance(data, dict) else None
 
 
 @dataclass
@@ -33,6 +67,9 @@ class BridgeTask:
     error: dict[str, Any] | None = None
     logs: list[dict[str, Any]] = field(default_factory=list)
     cancel_requested: bool = False
+    idempotency_key: str | None = None
+    request_fingerprint: str | None = None
+    generation: str | None = None
 
     def as_dict(
         self,
@@ -52,6 +89,7 @@ class BridgeTask:
             "progress": self.progress,
             "current_step": self.current_step,
             "cancel_requested": self.cancel_requested,
+            "generation": self.generation,
         }
         if include_result:
             if self.result is not None:
@@ -71,12 +109,29 @@ class BridgeTaskManager:
         max_tasks: int = DEFAULT_MAX_TASKS,
         *,
         use_worker_thread: bool = True,
+        task_state_path: Path | None = None,
+        task_snapshot_path: Path | None = None,
+        task_state_max_bytes: int = DEFAULT_TASK_STATE_MAX_BYTES,
+        generation: str | None = None,
     ) -> None:
         self._client = client
         self._max_tasks = max(1, max_tasks)
         self._tasks: dict[str, BridgeTask] = {}
         self._queue: queue.Queue[str] = queue.Queue()
         self._lock = threading.Lock()
+        self._active_task_id: str | None = None
+        self._idempotency: dict[str, tuple[str, str]] = {}
+        self._generation = generation
+        self._task_state_path = Path(task_state_path).expanduser() if task_state_path else None
+        self._task_snapshot_path = (
+            Path(task_snapshot_path).expanduser() if task_snapshot_path else None
+        )
+        self._task_state_max_bytes = max(1, int(task_state_max_bytes))
+        self._last_snapshot_at = 0.0
+        self._last_progress_event_at = 0.0
+        self._task_state_error: str | None = None
+        self._task_snapshot_error: str | None = None
+        self._load_state()
         # The threaded bridge runs Origin calls off a dedicated worker thread.
         # The embedded cooperative bridge must keep originpro on Origin's UI
         # thread, so it owns no worker and drains the queue via ``pump_pending``
@@ -89,16 +144,64 @@ class BridgeTaskManager:
             )
             self._worker.start()
 
-    def submit(self, method: str, params: dict[str, Any]) -> dict[str, Any]:
+    def submit(
+        self,
+        method: str,
+        params: dict[str, Any],
+        *,
+        idempotency_key: str | None = None,
+    ) -> dict[str, Any]:
         if method not in TASKABLE_METHODS:
             raise OriginOperationError(
                 f"Unsupported bridge task method: {method}",
                 error_code="unsupported_bridge_task_method",
             )
-        task = BridgeTask(task_id=str(uuid.uuid4()), method=method, params=params)
+        clean_key = str(idempotency_key).strip() if idempotency_key is not None else None
+        if clean_key == "":
+            clean_key = None
+        if clean_key is not None and len(clean_key) > MAX_IDEMPOTENCY_KEY_LENGTH:
+            raise OriginOperationError(
+                f"Idempotency key cannot exceed {MAX_IDEMPOTENCY_KEY_LENGTH} characters.",
+                error_code="invalid_request",
+            )
+        fingerprint = self._request_fingerprint(method, params)
         with self._lock:
+            if clean_key is not None:
+                existing = self._idempotency.get(clean_key)
+                if existing is not None:
+                    existing_fingerprint, existing_task_id = existing
+                    if existing_fingerprint != fingerprint:
+                        raise OriginOperationError(
+                            "Idempotency key was reused with different task parameters.",
+                            error_code="bridge_idempotency_conflict",
+                        )
+                    existing_task = self._tasks.get(existing_task_id)
+                    if existing_task is not None:
+                        return {
+                            "task": existing_task.as_dict(include_result=False),
+                            "deduplicated": True,
+                        }
+                    self._idempotency.pop(clean_key, None)
+            task = BridgeTask(
+                task_id=str(uuid.uuid4()),
+                method=method,
+                params=params,
+                idempotency_key=clean_key,
+                request_fingerprint=fingerprint,
+                generation=self._generation,
+            )
             self._make_room_locked()
             self._tasks[task.task_id] = task
+            if clean_key is not None:
+                self._idempotency[clean_key] = (fingerprint, task.task_id)
+            try:
+                self._persist_event_locked(task, "accepted", force=True, required=True)
+            except OriginOperationError:
+                self._tasks.pop(task.task_id, None)
+                if clean_key is not None:
+                    self._idempotency.pop(clean_key, None)
+                raise
+            self._write_snapshot_locked(force=True)
         self._queue.put(task.task_id)
         return {"task": task.as_dict(include_result=False)}
 
@@ -148,6 +251,8 @@ class BridgeTaskManager:
                         "message": "Task cancelled before it started.",
                     }
                 )
+                self._persist_event_locked(task, "cancelled", force=True)
+                self._write_snapshot_locked(force=True)
                 changed = True
             elif task.status in TERMINAL_TASK_STATUSES:
                 changed = False
@@ -164,6 +269,8 @@ class BridgeTaskManager:
                         ),
                     }
                 )
+                self._persist_event_locked(task, "cancel_requested")
+                self._write_snapshot_locked()
                 changed = True
             return {
                 "cancel_requested": task.cancel_requested,
@@ -182,6 +289,18 @@ class BridgeTaskManager:
                 reverse=True,
             )[: min(limit, 100)]
             return {"tasks": [task.as_dict(include_result=False) for task in tasks]}
+
+    def summary(self) -> dict[str, Any]:
+        with self._lock:
+            active = self._tasks.get(self._active_task_id or "")
+            return {
+                "queue_length": sum(task.status == "queued" for task in self._tasks.values()),
+                "active_task": (
+                    active.as_dict(include_result=False) if active is not None else None
+                ),
+                "task_state_error": self._task_state_error,
+                "task_snapshot_error": self._task_snapshot_error,
+            }
 
     def _work(self) -> None:
         while True:
@@ -236,12 +355,15 @@ class BridgeTaskManager:
             if task is None or task.status != "queued":
                 return None
             task.status = "running"
+            self._active_task_id = task.task_id
             now = time.time()
             task.started_at = now
             task.updated_at = now
             task.progress = 0.0
             task.current_step = "Starting"
             task.logs.append({"time": now, "level": "info", "message": "Task started."})
+            self._persist_event_locked(task, "started", force=True)
+            self._write_snapshot_locked(force=True)
             return task
 
     def _finish_task(
@@ -280,6 +402,10 @@ class BridgeTaskManager:
                 task.logs.append(
                     {"time": task.finished_at, "level": "info", "message": "Task completed."}
                 )
+            if self._active_task_id == task.task_id:
+                self._active_task_id = None
+            self._persist_event_locked(task, task.status, force=True)
+            self._write_snapshot_locked(force=True)
             self._prune_locked()
 
     def _progress_callback(self, task_id: str) -> Callable[[float | None, str, str | None], None]:
@@ -301,15 +427,25 @@ class BridgeTaskManager:
             if task is None or task.status in TERMINAL_TASK_STATUSES:
                 return
             now = time.time()
+            previous_step = task.current_step
+            previous_log = task.logs[-1]["message"] if task.logs else None
             task.updated_at = now
             if progress is not None:
                 task.progress = max(0.0, min(float(progress), 1.0))
             if step:
                 task.current_step = step
             if message:
-                last = task.logs[-1]["message"] if task.logs else None
-                if last != message:
+                if previous_log != message:
                     task.logs.append({"time": now, "level": "info", "message": message})
+            should_persist = (
+                previous_step != task.current_step
+                or previous_log != (message or previous_log)
+                or now - self._last_progress_event_at >= TASK_SNAPSHOT_DEBOUNCE_SECONDS
+            )
+            if should_persist:
+                self._persist_event_locked(task, "progress")
+                self._last_progress_event_at = now
+                self._write_snapshot_locked()
 
     def _prune_locked(self) -> None:
         overflow = len(self._tasks) - self._max_tasks
@@ -321,6 +457,8 @@ class BridgeTaskManager:
         )
         for task in removable[:overflow]:
             self._tasks.pop(task.task_id, None)
+            if task.idempotency_key:
+                self._idempotency.pop(task.idempotency_key, None)
 
     def _make_room_locked(self) -> None:
         """Make room for one task while keeping the configured hard bound."""
@@ -334,6 +472,8 @@ class BridgeTaskManager:
         )
         if removable is not None:
             self._tasks.pop(removable.task_id, None)
+            if removable.idempotency_key:
+                self._idempotency.pop(removable.idempotency_key, None)
             return
         raise OriginOperationError(
             (
@@ -342,3 +482,185 @@ class BridgeTaskManager:
             ),
             error_code="bridge_task_capacity_reached",
         )
+
+    @staticmethod
+    def _request_fingerprint(method: str, params: dict[str, Any]) -> str:
+        payload = json.dumps(
+            {"method": method, "params": params},
+            sort_keys=True,
+            separators=(",", ":"),
+            default=str,
+        ).encode("utf-8")
+        return hashlib.sha256(payload).hexdigest()
+
+    def _persist_event_locked(
+        self,
+        task: BridgeTask,
+        event: str,
+        *,
+        force: bool = False,
+        required: bool = False,
+    ) -> None:
+        if self._task_state_path is None:
+            return
+        record = self._state_record(task, event)
+        try:
+            self._task_state_path.parent.mkdir(parents=True, exist_ok=True)
+            self._compact_state_log_locked()
+            with self._task_state_path.open("a", encoding="utf-8", newline="\n") as handle:
+                handle.write(json.dumps(record, separators=(",", ":")) + "\n")
+                handle.flush()
+                if force:
+                    os.fsync(handle.fileno())
+            self._task_state_error = None
+        except OSError as exc:
+            self._task_state_error = str(exc)
+            if required:
+                raise OriginOperationError(
+                    f"Could not persist bridge task state: {exc}",
+                    error_code="bridge_task_state_write_failed",
+                ) from exc
+
+    def _state_record(self, task: BridgeTask, event: str) -> dict[str, Any]:
+        return {
+            "version": TASK_SNAPSHOT_VERSION,
+            "event": event,
+            "time": time.time(),
+            "task": {
+                "task_id": task.task_id,
+                "method": task.method,
+                "status": task.status,
+                "submitted_at": task.submitted_at,
+                "started_at": task.started_at,
+                "finished_at": task.finished_at,
+                "updated_at": task.updated_at,
+                "progress": task.progress,
+                "current_step": task.current_step,
+                "cancel_requested": task.cancel_requested,
+                "idempotency_key": task.idempotency_key,
+                "request_fingerprint": task.request_fingerprint,
+                "generation": task.generation,
+            },
+        }
+
+    def _compact_state_log_locked(self) -> None:
+        target = self._task_state_path
+        if target is None or not target.exists():
+            return
+        temporary: Path | None = None
+        try:
+            if target.stat().st_size < self._task_state_max_bytes:
+                return
+            temporary = target.with_name(f"{target.name}.{os.getpid()}.compact.tmp")
+            records = [
+                self._state_record(task, "checkpoint")
+                for task in sorted(self._tasks.values(), key=lambda value: value.submitted_at)
+            ]
+            with temporary.open("w", encoding="utf-8", newline="\n") as handle:
+                for record in records:
+                    handle.write(json.dumps(record, separators=(",", ":")) + "\n")
+                handle.flush()
+                os.fsync(handle.fileno())
+            os.replace(temporary, target)
+        except OSError:
+            try:
+                if temporary is not None:
+                    temporary.unlink(missing_ok=True)
+            except OSError:
+                pass
+            raise
+
+    def _write_snapshot_locked(self, *, force: bool = False) -> None:
+        if self._task_snapshot_path is None:
+            return
+        now = time.monotonic()
+        if not force and now - self._last_snapshot_at < TASK_SNAPSHOT_DEBOUNCE_SECONDS:
+            return
+        payload = {
+            "version": TASK_SNAPSHOT_VERSION,
+            "updated_at": time.time(),
+            "generation": self._generation,
+            "tasks": [
+                task.as_dict(include_result=False)
+                for task in sorted(
+                    self._tasks.values(),
+                    key=lambda value: value.submitted_at,
+                    reverse=True,
+                )[: self._max_tasks]
+            ],
+        }
+        target = self._task_snapshot_path
+        temporary = target.with_name(f"{target.name}.{os.getpid()}.tmp")
+        try:
+            target.parent.mkdir(parents=True, exist_ok=True)
+            temporary.write_text(
+                json.dumps(payload, separators=(",", ":")) + "\n",
+                encoding="utf-8",
+            )
+            os.replace(temporary, target)
+            self._last_snapshot_at = now
+            self._task_snapshot_error = None
+        except OSError as exc:
+            try:
+                temporary.unlink(missing_ok=True)
+            except OSError:
+                pass
+            self._task_snapshot_error = str(exc)
+
+    def _load_state(self) -> None:
+        if self._task_state_path is None or not self._task_state_path.exists():
+            return
+        try:
+            lines = self._task_state_path.read_text(encoding="utf-8").splitlines()
+        except OSError:
+            return
+        for line in lines[-self._max_tasks * 8 :]:
+            try:
+                record = json.loads(line)
+                data = record.get("task") if isinstance(record, dict) else None
+                if not isinstance(data, dict) or not data.get("task_id"):
+                    continue
+            except (TypeError, ValueError):
+                continue
+            task_id = str(data["task_id"])
+            task = self._tasks.get(task_id)
+            if task is None:
+                try:
+                    task = BridgeTask(
+                        task_id=task_id,
+                        method=str(data.get("method") or "unknown"),
+                        params={},
+                        submitted_at=float(data.get("submitted_at") or time.time()),
+                        generation=data.get("generation"),
+                        idempotency_key=data.get("idempotency_key"),
+                        request_fingerprint=data.get("request_fingerprint"),
+                    )
+                except (TypeError, ValueError):
+                    continue
+                self._tasks[task_id] = task
+            for field_name in (
+                "status",
+                "submitted_at",
+                "started_at",
+                "finished_at",
+                "updated_at",
+                "progress",
+                "current_step",
+                "cancel_requested",
+            ):
+                if field_name in data:
+                    setattr(task, field_name, data[field_name])
+            if task.idempotency_key and task.request_fingerprint:
+                self._idempotency[task.idempotency_key] = (
+                    task.request_fingerprint,
+                    task.task_id,
+                )
+        for task in self._tasks.values():
+            if task.status not in TERMINAL_TASK_STATUSES:
+                task.status = "interrupted"
+                task.current_step = "Interrupted by bridge restart"
+                task.finished_at = time.time()
+                task.updated_at = task.finished_at
+                self._persist_event_locked(task, "interrupted", force=True)
+        self._prune_locked()
+        self._write_snapshot_locked(force=True)

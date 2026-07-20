@@ -1,5 +1,8 @@
 from __future__ import annotations
 
+import base64
+import json
+import re
 from pathlib import Path
 from typing import Any
 
@@ -233,6 +236,160 @@ class _ProjectOrganizationMixin(_OriginClientBase):
         finally:
             if path is not None and original:
                 pe.cd(original)
+
+    def list_project_summary(
+        self,
+        folder: str,
+        recursive: bool = False,
+        counts_only: bool = True,
+        page_types: list[str] | None = None,
+        name_regex: str | None = None,
+        long_name_regex: str | None = None,
+        source_regex: str | None = None,
+        depth_limit: int = 0,
+        max_items: int = 100,
+        page_token: str | None = None,
+    ) -> dict[str, Any]:
+        """Return a bounded, filtered Project Explorer summary.
+
+        The existing ``list_project`` and ``list_project_folder`` methods keep
+        their historical full-result behavior. This method deliberately makes
+        the bounded workflow explicit for large projects.
+        """
+
+        if max_items < 1:
+            raise OriginOperationError(
+                "max_items must be at least 1.", error_code="invalid_request"
+            )
+        if depth_limit < 0:
+            raise OriginOperationError(
+                "depth_limit cannot be negative.", error_code="invalid_request"
+            )
+        clean_folder = self._validate_project_path(folder)
+        if not clean_folder.replace("\\", "/").startswith("/"):
+            raise OriginOperationError(
+                "folder must be an absolute Project Explorer path.",
+                error_code="invalid_request",
+            )
+        filters = {
+            "folder": clean_folder,
+            "recursive": bool(recursive),
+            "counts_only": bool(counts_only),
+            "page_types": list(page_types or []),
+            "name_regex": name_regex,
+            "long_name_regex": long_name_regex,
+            "source_regex": source_regex,
+            "depth_limit": int(depth_limit),
+            "max_items": int(max_items),
+        }
+        patterns = {}
+        for key in ("name_regex", "long_name_regex", "source_regex"):
+            value = filters[key]
+            if value:
+                try:
+                    patterns[key] = re.compile(str(value), re.IGNORECASE)
+                except re.error as exc:
+                    raise OriginOperationError(
+                        f"Invalid {key}: {exc}", error_code="invalid_request"
+                    ) from exc
+
+        identity = self.project_identity()
+        fingerprint = identity.get("project_fingerprint")
+        bridge_generation = getattr(self, "_bridge_generation", None)
+        cursor = 0
+        if page_token:
+            token_data = self._decode_project_page_token(page_token)
+            if token_data.get("filters") != filters:
+                raise OriginOperationError(
+                    "Project summary page token does not match the query.",
+                    error_code="project_query_stale",
+                )
+            token_fingerprint = token_data.get("project_fingerprint")
+            if token_fingerprint and fingerprint and token_fingerprint != fingerprint:
+                raise OriginOperationError(
+                    "Project summary page token is stale for the current project.",
+                    error_code="project_query_stale",
+                )
+            if token_data.get("bridge_generation") != bridge_generation:
+                raise OriginOperationError(
+                    "Project summary page token is stale for this bridge generation.",
+                    error_code="project_query_stale",
+                )
+            cursor = max(0, int(token_data.get("cursor", 0)))
+
+        entries: list[str] = []
+        requested_types: list[str | None] = list(page_types) if page_types else [None]
+        for page_type in requested_types:
+            listing = self.list_project_folder(
+                path=clean_folder,
+                page_type=page_type,
+                recursive=recursive,
+            )
+            for raw_entry in listing.get("entries", []):
+                entry = str(raw_entry)
+                if any(
+                    pattern is not None and not pattern.search(entry)
+                    for key, pattern in patterns.items()
+                    if key in {"name_regex", "long_name_regex", "source_regex"}
+                ):
+                    continue
+                if depth_limit and self._project_entry_depth(entry) > depth_limit:
+                    continue
+                if entry not in entries:
+                    entries.append(entry)
+
+        response: dict[str, Any] = {
+            "folder": clean_folder,
+            "recursive": bool(recursive),
+            "counts_only": bool(counts_only),
+            "filters": filters,
+            "count": len(entries),
+            "total_count": len(entries),
+            "project_fingerprint": fingerprint,
+            "bridge_generation": bridge_generation,
+            "project_identity_available": bool(identity.get("project_identity_available")),
+            "page_token": page_token,
+            "next_page_token": None,
+        }
+        if not counts_only:
+            page = entries[cursor : cursor + max_items]
+            response["entries"] = page
+            next_cursor = cursor + len(page)
+            if next_cursor < len(entries):
+                response["next_page_token"] = self._encode_project_page_token(
+                    {
+                        "filters": filters,
+                        "cursor": next_cursor,
+                        "project_fingerprint": fingerprint,
+                        "bridge_generation": bridge_generation,
+                    }
+                )
+        return response
+
+    @staticmethod
+    def _encode_project_page_token(data: dict[str, Any]) -> str:
+        encoded = json.dumps(data, sort_keys=True, separators=(",", ":")).encode("utf-8")
+        return base64.urlsafe_b64encode(encoded).decode("ascii").rstrip("=")
+
+    @staticmethod
+    def _decode_project_page_token(token: str) -> dict[str, Any]:
+        try:
+            padding = "=" * (-len(token) % 4)
+            data = json.loads(base64.urlsafe_b64decode(token + padding).decode("utf-8"))
+        except (ValueError, TypeError, json.JSONDecodeError) as exc:
+            raise OriginOperationError(
+                "Invalid project summary page token.", error_code="project_query_stale"
+            ) from exc
+        if not isinstance(data, dict):
+            raise OriginOperationError(
+                "Invalid project summary page token.", error_code="project_query_stale"
+            )
+        return data
+
+    @staticmethod
+    def _project_entry_depth(entry: str) -> int:
+        clean = re.sub(r"^<[^>]+>", "", entry).strip("/")
+        return clean.count("/")
 
     def set_project_folder(self, path: str) -> dict[str, Any]:
         pe = self._project_explorer()

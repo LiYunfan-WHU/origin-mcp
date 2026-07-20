@@ -10,6 +10,7 @@ from dataclasses import dataclass
 from pathlib import Path
 from typing import Any
 
+from ._bridge_tasks import read_task_snapshot
 from .bridge_handshake import read_handshake
 from .errors import OriginBridgeError
 from .refs import GraphRef, WorksheetRef
@@ -76,6 +77,8 @@ class OriginBridgeConfig:
     lease_id: str | None = None
     origin_pid: int | None = None
     handshake_managed: bool = False
+    task_state_path: Path | None = None
+    task_snapshot_path: Path | None = None
 
     def __post_init__(self) -> None:
         if not str(self.host).strip():
@@ -140,6 +143,13 @@ class OriginBridgeConfig:
             )
         )
 
+        task_state_value = env.get("ORIGIN_MCP_BRIDGE_TASK_STATE") or handshake.get(
+            "task_state_path"
+        )
+        task_snapshot_value = env.get("ORIGIN_MCP_BRIDGE_TASK_SNAPSHOT") or handshake.get(
+            "task_snapshot_path"
+        )
+
         return cls(
             host=resolved_host,
             port=resolved_port,
@@ -149,6 +159,10 @@ class OriginBridgeConfig:
             lease_id=_optional_string(handshake.get("lease_id")),
             origin_pid=_optional_int(handshake.get("origin_pid") or handshake.get("pid")),
             handshake_managed=handshake_managed,
+            task_state_path=Path(task_state_value).expanduser() if task_state_value else None,
+            task_snapshot_path=(
+                Path(task_snapshot_value).expanduser() if task_snapshot_value else None
+            ),
         )
 
 
@@ -172,6 +186,9 @@ class OriginBridgeClient:
             try:
                 return self._request_once(method, params)
             except OriginBridgeError as exc:
+                snapshot_result = self._snapshot_fallback(method, params, exc)
+                if snapshot_result is not None:
+                    return snapshot_result
                 if (
                     refresh_attempt
                     or not self.config.handshake_managed
@@ -188,6 +205,38 @@ class OriginBridgeClient:
                 self.close()
                 self.config = refreshed
         raise OriginBridgeError("Origin bridge authentication refresh failed.")
+
+    def _snapshot_fallback(
+        self,
+        method: str,
+        params: dict[str, Any] | None,
+        exc: OriginBridgeError,
+    ) -> dict[str, Any] | None:
+        if method not in {"task_status", "list_tasks"}:
+            return None
+        if exc.error_code not in {
+            "origin_bridge_timeout",
+            "origin_bridge_unavailable",
+            "origin_bridge_failed",
+        }:
+            return None
+        snapshot = read_task_snapshot(self.config.task_snapshot_path)
+        if not isinstance(snapshot, dict):
+            return None
+        tasks = snapshot.get("tasks")
+        if not isinstance(tasks, list):
+            return None
+        if method == "list_tasks":
+            limit = max(1, min(int((params or {}).get("limit", 20)), 100))
+            return {"tasks": [task for task in tasks if isinstance(task, dict)][:limit]}
+        task_id = str((params or {}).get("task_id") or "")
+        task = next(
+            (item for item in tasks if isinstance(item, dict) and item.get("task_id") == task_id),
+            None,
+        )
+        if task is None:
+            return None
+        return {"task": task}
 
     def _request_once(
         self,

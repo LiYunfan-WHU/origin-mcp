@@ -63,6 +63,7 @@ STANDARD_TOOL_NAMES = frozenset(
         "origin_export_note_html",
         "origin_delete_note",
         "origin_list_project_folder",
+        "origin_list_project_summary",
         "origin_set_project_folder",
         "origin_create_project_folder",
         "origin_move_project_item",
@@ -176,6 +177,7 @@ COMPACT_TOOL_NAMES = frozenset(
         "origin_format_graph",
         "origin_export_graph",
         "origin_view_graph",
+        "origin_list_project_summary",
         "origin_run_analysis",
         "origin_run_labtalk",
         "origin_bridge_shutdown",
@@ -298,6 +300,11 @@ _COMMON_PARAMETER_DESCRIPTIONS = {
     "encoding": "Text-file character encoding. Omit to use automatic/default decoding.",
     "excel_sheet": "Excel sheet name or zero-based sheet index; ignored for text files.",
     "export_path": "Optional output path for exporting the created graph.",
+    "expected_project_fingerprint": (
+        "Expected lightweight project fingerprint; refuse writes when it differs."
+    ),
+    "expected_project_path": "Expected active OPJU path; refuse writes when it differs.",
+    "expected_project_root": "Expected Project Explorer root; refuse writes when it differs.",
     "graph_name": "Origin graph page name. Omit to use the active graph or create a new page.",
     "header": "Zero-based input row to use as column names; null means no header row.",
     "host": "Optional Origin bridge host override. Normally omit to use configured localhost.",
@@ -345,6 +352,9 @@ _COMMON_PARAMETER_DESCRIPTIONS = {
         "the origin-mcp scientific preset."
     ),
     "task_id": "Background task identifier returned by origin_bridge_submit_task.",
+    "idempotency_key": (
+        "Optional stable key that makes repeated task submissions return the same task."
+    ),
     "timeout": "Bridge request timeout in seconds; null uses the configured default.",
     "title": "Optional Origin page long name or graph title.",
     "token": "Optional bridge authentication token override. Normally omit to use the handshake.",
@@ -515,6 +525,20 @@ def _json_safe(value: Any) -> Any:
     if isinstance(value, (list, tuple, set)):
         return [_json_safe(item) for item in value]
     return value
+
+
+def _project_expectations(
+    *,
+    expected_project_path: str | None = None,
+    expected_project_root: str | None = None,
+    expected_project_fingerprint: str | None = None,
+) -> dict[str, str]:
+    values = {
+        "expected_project_path": expected_project_path,
+        "expected_project_root": expected_project_root,
+        "expected_project_fingerprint": expected_project_fingerprint,
+    }
+    return {key: value for key, value in values.items() if value not in {None, ""}}
 
 
 def _error(exc: Exception) -> dict[str, Any]:

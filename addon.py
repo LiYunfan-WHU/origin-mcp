@@ -542,10 +542,16 @@ def start_origin_mcp_bridge(
         # checkout instead of continuing to serve an older installed copy.
         _clear_origin_mcp_imports()
         package_source = _ensure_origin_mcp_importable(src_dir)
+        from origin_mcp._bridge_tasks import (
+            default_task_snapshot_path,
+            default_task_state_path,
+        )
         from origin_mcp.bridge_handshake import generate_generation, generate_token
 
         generation = generate_generation()
         lease_id = generation
+        task_state_path = default_task_state_path()
+        task_snapshot_path = default_task_snapshot_path(task_state_path)
 
         if token is None and not _env_bool("ORIGIN_MCP_BRIDGE_NO_AUTH", False):
             # Generate a per-session token so the bridge is not reachable by any
@@ -576,6 +582,8 @@ def start_origin_mcp_bridge(
             generation=generation,
             lease_id=lease_id,
             origin_pid=os.getpid(),
+            task_state_path=task_state_path,
+            task_snapshot_path=task_snapshot_path,
         )
     except Exception as exc:
         _emit(
@@ -610,6 +618,8 @@ def start_origin_mcp_bridge(
                 generation=generation,
                 lease_id=lease_id,
                 origin_pid=os.getpid(),
+                task_state_path=task_state_path,
+                task_snapshot_path=task_snapshot_path,
             )
         except Exception as exc:  # pragma: no cover - defensive
             _emit(
@@ -652,6 +662,8 @@ def start_origin_mcp_bridge(
         "generation": generation,
         "lease_id": lease_id,
         "origin_pid": os.getpid(),
+        "task_state_path": str(task_state_path),
+        "task_snapshot_path": str(task_snapshot_path),
     }
     _notify(
         "Bridge is running inside Origin.",
@@ -666,6 +678,8 @@ def start_origin_mcp_bridge(
             "generation": generation,
             "lease_id": lease_id,
             "origin_pid": os.getpid(),
+            "task_state_path": str(task_state_path),
+            "task_snapshot_path": str(task_snapshot_path),
             "handshake_path": str(handshake_path) if handshake_path else None,
             "install_phase": "running",
             "last_successful_start": time.strftime("%Y-%m-%dT%H:%M:%SZ", time.gmtime()),

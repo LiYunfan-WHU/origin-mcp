@@ -1,6 +1,7 @@
 from __future__ import annotations
 
 import inspect
+import ntpath
 from collections.abc import Callable
 from contextlib import AbstractContextManager, nullcontext
 from pathlib import Path
@@ -26,6 +27,7 @@ def _origin_call_guard(client: OriginClient) -> AbstractContextManager[Any]:
 
 ALLOWED_CLIENT_METHODS = {
     "connect",
+    "project_identity",
     "capabilities",
     "plot_type_coverage",
     "default_plot_config",
@@ -112,6 +114,7 @@ ALLOWED_CLIENT_METHODS = {
     "plot_table_by_id",
     "plot_matrix_by_id",
     "list_project",
+    "list_project_summary",
     "rename_object",
     "delete_object",
     "set_axis",
@@ -167,6 +170,65 @@ TASKABLE_METHODS = {
     *ALLOWED_CLIENT_METHODS,
 }
 
+_PROJECT_EXPECTATION_KEYS = {
+    "expected_project_path": "project_path",
+    "expected_project_root": "project_root",
+    "expected_project_fingerprint": "project_fingerprint",
+}
+
+
+def _normalize_project_file_path(value: Any) -> str:
+    return ntpath.normcase(ntpath.abspath(str(value)))
+
+
+def _normalize_project_explorer_root(value: Any) -> str:
+    parts = [part for part in str(value).strip().replace("\\", "/").split("/") if part]
+    return "/" + "/".join(parts).casefold()
+
+
+def _project_checked_params(client: OriginClient, params: dict[str, Any]) -> dict[str, Any]:
+    expected = {
+        key: value
+        for key, value in params.items()
+        if key in _PROJECT_EXPECTATION_KEYS and value is not None and value != ""
+    }
+    if not expected:
+        return params
+    getter = getattr(client, "project_identity", None)
+    if not callable(getter):
+        raise OriginOperationError(
+            "Project identity checks are unavailable in this Origin client.",
+            error_code="project_identity_unavailable",
+        )
+    identity = getter()
+    if not isinstance(identity, dict) or not identity.get("project_identity_available"):
+        raise OriginOperationError(
+            "The active Origin project identity is unavailable; refusing to write.",
+            error_code="project_identity_unavailable",
+        )
+    for expected_key, identity_key in _PROJECT_EXPECTATION_KEYS.items():
+        if expected_key not in expected:
+            continue
+        actual = identity.get(identity_key)
+        requested = expected[expected_key]
+        if actual is None or actual == "":
+            raise OriginOperationError(
+                f"Project identity field {identity_key} is unavailable; refusing to write.",
+                error_code="project_identity_unavailable",
+            )
+        if identity_key == "project_path":
+            actual = _normalize_project_file_path(actual)
+            requested = _normalize_project_file_path(requested)
+        elif identity_key == "project_root":
+            actual = _normalize_project_explorer_root(actual)
+            requested = _normalize_project_explorer_root(requested)
+        if actual != requested:
+            raise OriginOperationError(
+                f"Project identity mismatch for {identity_key}; refusing to write.",
+                error_code="project_identity_mismatch",
+            )
+    return {key: value for key, value in params.items() if key not in _PROJECT_EXPECTATION_KEYS}
+
 
 def call_client_method(
     client: OriginClient,
@@ -187,8 +249,9 @@ def call_client_method(
         )
     restored_args = [restore_bridge_value(arg) for arg in args]
     restored_kwargs = {key: restore_bridge_value(value) for key, value in kwargs.items()}
-    coerced_args, coerced_kwargs = coerce_path_args(func, restored_args, restored_kwargs)
     with _origin_call_guard(client):
+        restored_kwargs = _project_checked_params(client, restored_kwargs)
+        coerced_args, coerced_kwargs = coerce_path_args(func, restored_args, restored_kwargs)
         return func(*coerced_args, **coerced_kwargs)
 
 

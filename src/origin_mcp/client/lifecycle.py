@@ -1,6 +1,9 @@
 from __future__ import annotations
 
+import hashlib
 import importlib
+import json
+import os
 import tempfile
 import uuid
 from pathlib import Path
@@ -22,6 +25,80 @@ class _LifecycleMixin(_OriginClientBase):
             "visible": show,
             "origin_version": version,
             **show_result,
+        }
+
+    def project_identity(self) -> dict[str, Any]:
+        """Return lightweight identity metadata for the active Origin project."""
+
+        op = self.op
+        project_path: str | None = None
+        for name in ("project_path", "project_file", "file_name", "filename", "fname"):
+            value = getattr(op, name, None)
+            try:
+                value = value() if callable(value) else value
+            except Exception:
+                continue
+            if not isinstance(value, (str, Path)) or not str(value).strip():
+                continue
+            candidate = Path(str(value)).expanduser()
+            if candidate.suffix.lower() in {".opju", ".opj"} or candidate.exists():
+                try:
+                    project_path = str(candidate.resolve())
+                except OSError:
+                    project_path = str(candidate)
+                break
+
+        project_root: str | None = None
+        try:
+            project_root = self._project_root_path()
+        except Exception:
+            project_root = None
+            pe = getattr(op, "pe", None)
+            root_getter = getattr(pe, "root_folder", None)
+            try:
+                root = root_getter() if callable(root_getter) else None
+                root_value = getattr(root, "path", None)
+                project_root = (
+                    str(root_value() if callable(root_value) else root_value or "") or None
+                )
+            except Exception:
+                project_root = None
+
+        dirty: bool | None = None
+        for name in ("is_modified", "is_dirty", "dirty", "modified"):
+            value = getattr(op, name, None)
+            try:
+                value = value() if callable(value) else value
+            except Exception:
+                continue
+            if isinstance(value, bool):
+                dirty = value
+                break
+
+        size_bytes: int | None = None
+        mtime_ns: int | None = None
+        if project_path:
+            try:
+                stat = os.stat(project_path)
+                size_bytes = int(stat.st_size)
+                mtime_ns = int(stat.st_mtime_ns)
+            except OSError:
+                pass
+
+        fingerprint_payload = {
+            "project_path": project_path,
+            "project_root": project_root,
+            "dirty": dirty,
+            "size_bytes": size_bytes,
+            "mtime_ns": mtime_ns,
+        }
+        fingerprint = hashlib.sha256(
+            json.dumps(fingerprint_payload, sort_keys=True, separators=(",", ":")).encode("utf-8")
+        ).hexdigest()
+        return {
+            **fingerprint_payload,
+            "project_fingerprint": fingerprint,
+            "project_identity_available": bool(project_path or project_root),
         }
 
     def capabilities(

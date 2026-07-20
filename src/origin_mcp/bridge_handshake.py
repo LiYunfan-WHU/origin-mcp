@@ -63,6 +63,8 @@ def write_handshake(
     generation: str | None = None,
     lease_id: str | None = None,
     origin_pid: int | None = None,
+    task_state_path: Path | None = None,
+    task_snapshot_path: Path | None = None,
 ) -> Path:
     """Atomically write the bridge handshake file and return its path.
 
@@ -89,6 +91,10 @@ def write_handshake(
     }
     if status_path is not None:
         payload["status_path"] = str(status_path.expanduser().resolve())
+    if task_state_path is not None:
+        payload["task_state_path"] = str(task_state_path.expanduser().resolve())
+    if task_snapshot_path is not None:
+        payload["task_snapshot_path"] = str(task_snapshot_path.expanduser().resolve())
     tmp = target.with_name(target.name + f".{os.getpid()}.tmp")
     tmp.write_text(json.dumps(payload, indent=2, sort_keys=True) + "\n", encoding="utf-8")
     try:

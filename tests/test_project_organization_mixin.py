@@ -226,3 +226,56 @@ def test_project_folder_protects_root_and_script_boundaries(
         project_client.create_project_folder('bad"; exit;')
     with pytest.raises(OriginOperationError, match="confirm=true"):
         project_client.delete_project_folder("/UNTITLED/Anything", recursive=True)
+
+
+def test_project_summary_paginates_without_changing_legacy_listing(
+    project_client: OriginClient,
+) -> None:
+    project_client.create_project_folder("Component-A", parent="/UNTITLED")
+    project_client.create_project_folder("Component-B", parent="/UNTITLED")
+
+    first = project_client.list_project_summary(
+        folder="/UNTITLED",
+        counts_only=False,
+        max_items=1,
+    )
+    assert first["entries"] == ["Component-A"]
+    assert first["next_page_token"]
+
+    second = project_client.list_project_summary(
+        folder="/UNTITLED",
+        counts_only=False,
+        max_items=1,
+        page_token=first["next_page_token"],
+    )
+    assert second["entries"] == ["Component-B"]
+    assert second["next_page_token"] is None
+
+    legacy = project_client.list_project_folder("/UNTITLED")
+    assert legacy["entries"] == ["Component-A", "Component-B"]
+
+
+def test_project_summary_requires_absolute_folder_and_rejects_stale_generation(
+    project_client: OriginClient,
+) -> None:
+    with pytest.raises(OriginOperationError, match="absolute Project Explorer path"):
+        project_client.list_project_summary(folder="Component-A")
+
+    project_client.create_project_folder("Component-A", parent="/UNTITLED")
+    project_client.create_project_folder("Component-B", parent="/UNTITLED")
+    project_client._bridge_generation = "generation-one"
+    first = project_client.list_project_summary(
+        folder="/UNTITLED",
+        counts_only=False,
+        max_items=1,
+    )
+    project_client._bridge_generation = "generation-two"
+
+    with pytest.raises(OriginOperationError) as excinfo:
+        project_client.list_project_summary(
+            folder="/UNTITLED",
+            counts_only=False,
+            max_items=1,
+            page_token=first["next_page_token"],
+        )
+    assert excinfo.value.error_code == "project_query_stale"

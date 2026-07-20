@@ -14,12 +14,16 @@ from collections import OrderedDict
 from collections.abc import Callable
 from dataclasses import dataclass, field
 from functools import partial
+from pathlib import Path
 from typing import TYPE_CHECKING, Any
 
 from . import __version__
 from ._bridge_dispatch import TASKABLE_METHODS, call_client_method, call_origin_method
 from ._bridge_protocol import error_code, json_safe, serialize_bridge_value
-from ._bridge_tasks import DEFAULT_MAX_TASKS, BridgeTaskManager
+from ._bridge_tasks import (
+    DEFAULT_MAX_TASKS,
+    BridgeTaskManager,
+)
 from .errors import OriginOperationError
 from .logging_config import debug_logging_enabled, log_bridge_event
 from .origin_client import OriginClient
@@ -40,6 +44,7 @@ def _keep_external_origin() -> bool:
 DEFAULT_HOST = "127.0.0.1"
 DEFAULT_PORT = 47631
 DEFAULT_REPLAY_CACHE_SIZE = 512
+PROJECT_IDENTITY_CACHE_SECONDS = 1.0
 
 
 def validate_bridge_host(host: str) -> None:
@@ -173,25 +178,70 @@ class _OriginBridgeServerState(_StateBase):
         generation: str | None = None,
         lease_id: str | None = None,
         origin_pid: int | None = None,
+        task_state_path: Path | None = None,
+        task_snapshot_path: Path | None = None,
     ) -> None:
         self.token = token
         self.generation = generation
         self.lease_id = lease_id
         self.origin_pid = os.getpid() if origin_pid is None else int(origin_pid)
         self.client = client or OriginClient()
+        self.client._bridge_generation = generation  # type: ignore[attr-defined]
         self.tasks = BridgeTaskManager(
             self.client,
             max_tasks=max_tasks,
             use_worker_thread=self.tasks_use_worker_thread,
+            task_state_path=task_state_path,
+            task_snapshot_path=task_snapshot_path,
+            generation=generation,
         )
         self.max_tasks = max(1, max_tasks)
         self.shutdown_requested = threading.Event()
         self.request_replay = _RequestReplayCache()
+        self._project_identity_cache: dict[str, Any] | None = None
+        self._project_identity_cached_at = 0.0
+
+    def project_identity(self) -> dict[str, Any]:
+        now = time.monotonic()
+        if (
+            self._project_identity_cache is not None
+            and now - self._project_identity_cached_at < PROJECT_IDENTITY_CACHE_SECONDS
+        ):
+            return self._project_identity_cache
+        getter = getattr(self.client, "project_identity", None)
+        if not callable(getter):
+            result = {
+                "project_identity_available": False,
+                "project_identity_error": "Origin client does not expose project_identity().",
+            }
+            self._project_identity_cache = result
+            self._project_identity_cached_at = now
+            return result
+        try:
+            with getattr(self.client, "_origin_call_lock", threading.Lock()):
+                identity = getter()
+        except Exception as exc:
+            result = {
+                "project_identity_available": False,
+                "project_identity_error": str(exc),
+            }
+            self._project_identity_cache = result
+            self._project_identity_cached_at = now
+            return result
+        result = {
+            "project_identity_available": True,
+            **(identity if isinstance(identity, dict) else {}),
+        }
+        self._project_identity_cache = result
+        self._project_identity_cached_at = now
+        return result
 
     def server_bind(self) -> None:
         if os.name == "nt" and hasattr(socket, "SO_EXCLUSIVEADDRUSE"):
-            self.socket.setsockopt(socket.SOL_SOCKET, socket.SO_EXCLUSIVEADDRUSE, 1)
-        super().server_bind()
+            self.socket.setsockopt(  # type: ignore[attr-defined]
+                socket.SOL_SOCKET, socket.SO_EXCLUSIVEADDRUSE, 1
+            )
+        super().server_bind()  # type: ignore[misc]
 
     def request_shutdown(self) -> None:
         self.shutdown_requested.set()
@@ -235,6 +285,8 @@ class OriginBridgeServer(_OriginBridgeServerState, socketserver.ThreadingTCPServ
         generation: str | None = None,
         lease_id: str | None = None,
         origin_pid: int | None = None,
+        task_state_path: Path | None = None,
+        task_snapshot_path: Path | None = None,
     ) -> None:
         validate_bridge_host(server_address[0])
         super().__init__(server_address, OriginBridgeHandler)
@@ -245,6 +297,8 @@ class OriginBridgeServer(_OriginBridgeServerState, socketserver.ThreadingTCPServ
             generation=generation,
             lease_id=lease_id,
             origin_pid=origin_pid,
+            task_state_path=task_state_path,
+            task_snapshot_path=task_snapshot_path,
         )
 
 
@@ -267,6 +321,8 @@ class OriginEmbeddedBridgeServer(_OriginBridgeServerState, socketserver.TCPServe
         generation: str | None = None,
         lease_id: str | None = None,
         origin_pid: int | None = None,
+        task_state_path: Path | None = None,
+        task_snapshot_path: Path | None = None,
     ) -> None:
         validate_bridge_host(server_address[0])
         super().__init__(server_address, OriginBridgeHandler)
@@ -277,6 +333,8 @@ class OriginEmbeddedBridgeServer(_OriginBridgeServerState, socketserver.TCPServe
             generation=generation,
             lease_id=lease_id,
             origin_pid=origin_pid,
+            task_state_path=task_state_path,
+            task_snapshot_path=task_snapshot_path,
         )
 
 
@@ -380,12 +438,15 @@ class OriginBridgeHandler(socketserver.StreamRequestHandler):
 
     def _call(self, method: str, params: dict[str, Any]) -> dict[str, Any]:
         if method == "ping":
+            project = self.server.project_identity()
             return {
                 "bridge": "origin-mcp-bridge",
                 "version": __version__,
                 "generation": self.server.generation,
                 "lease_id": self.server.lease_id,
                 "origin_pid": self.server.origin_pid,
+                **project,
+                **self.server.tasks.summary(),
                 "runtime": python_runtime_profile().as_dict(),
                 "taskable_methods": sorted(TASKABLE_METHODS),
                 "max_tasks": self.server.max_tasks,
@@ -395,7 +456,11 @@ class OriginBridgeHandler(socketserver.StreamRequestHandler):
             task_params = params.get("params") or {}
             if not isinstance(task_params, dict):
                 raise OriginOperationError("Bridge task params must be a JSON object.")
-            return self.server.tasks.submit(task_method, task_params)
+            return self.server.tasks.submit(
+                task_method,
+                task_params,
+                idempotency_key=params.get("idempotency_key"),
+            )
         if method == "task_status":
             return self.server.tasks.status(
                 str(params.get("task_id") or ""),

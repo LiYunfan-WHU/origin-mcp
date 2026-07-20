@@ -48,11 +48,15 @@ def test_generate_token_is_random_and_nonempty() -> None:
 
 def test_write_read_clear_roundtrip(isolated_handshake: Path) -> None:
     status_path = isolated_handshake.parent / "status.json"
+    task_state_path = isolated_handshake.parent / "tasks.jsonl"
+    task_snapshot_path = isolated_handshake.parent / "tasks.snapshot.json"
     bridge_handshake.write_handshake(
         "127.0.0.1",
         47631,
         "tok-123",
         status_path=status_path,
+        task_state_path=task_state_path,
+        task_snapshot_path=task_snapshot_path,
     )
 
     data = bridge_handshake.read_handshake()
@@ -65,6 +69,8 @@ def test_write_read_clear_roundtrip(isolated_handshake: Path) -> None:
     assert data["lease_id"] == data["generation"]
     assert data["origin_pid"] == data["pid"]
     assert data["status_path"] == str(status_path.resolve())
+    assert data["task_state_path"] == str(task_state_path.resolve())
+    assert data["task_snapshot_path"] == str(task_snapshot_path.resolve())
     assert bridge_handshake.read_handshake_token() == "tok-123"
 
     bridge_handshake.clear_handshake()
@@ -79,13 +85,23 @@ def test_read_handshake_returns_none_for_missing_or_invalid(isolated_handshake: 
 
 
 def test_from_env_reads_token_from_handshake(isolated_handshake: Path) -> None:
-    bridge_handshake.write_handshake("127.0.0.1", 50000, "handshake-token")
+    task_state_path = isolated_handshake.parent / "tasks.jsonl"
+    task_snapshot_path = isolated_handshake.parent / "tasks.snapshot.json"
+    bridge_handshake.write_handshake(
+        "127.0.0.1",
+        50000,
+        "handshake-token",
+        task_state_path=task_state_path,
+        task_snapshot_path=task_snapshot_path,
+    )
 
     config = OriginBridgeConfig.from_env()
 
     assert config.token == "handshake-token"
     assert config.host == "127.0.0.1"
     assert config.port == 50000
+    assert config.task_state_path == task_state_path.resolve()
+    assert config.task_snapshot_path == task_snapshot_path.resolve()
 
 
 def test_from_env_env_token_overrides_handshake(

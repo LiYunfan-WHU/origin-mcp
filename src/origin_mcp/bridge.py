@@ -17,6 +17,8 @@ from ._bridge_tasks import (
     TERMINAL_TASK_STATUSES,
     BridgeTask,
     BridgeTaskManager,
+    default_task_snapshot_path,
+    default_task_state_path,
 )
 
 ALLOWED_CLIENT_METHODS = _bridge_dispatch.ALLOWED_CLIENT_METHODS
@@ -62,7 +64,14 @@ def serve(
     token: str | None = None,
     max_tasks: int = DEFAULT_MAX_TASKS,
 ) -> None:
-    with OriginBridgeServer((host, port), token=token, max_tasks=max_tasks) as server:
+    state_path = default_task_state_path()
+    with OriginBridgeServer(
+        (host, port),
+        token=token,
+        max_tasks=max_tasks,
+        task_state_path=state_path,
+        task_snapshot_path=default_task_snapshot_path(state_path),
+    ) as server:
         # typeshed types ``server_address`` as a sockaddr that may have >2
         # fields; index instead of unpacking to stay type-clean for AF_INET.
         bound = server.server_address
