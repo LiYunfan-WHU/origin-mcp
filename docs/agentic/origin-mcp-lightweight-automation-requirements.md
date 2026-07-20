@@ -187,3 +187,8 @@ python scripts\build_origin_app.py --force --install
 Figure 2 现场需求原文位于：
 `E:\AI_workspace\Wavelength-polarization hybrid processing chip\figures\figure2\working-notes\Origin-MCP轻量化操作需求.md`。
 该文件用于背景参考，本仓库文档是 Origin MCP 工程侧的需求入口。
+
+后续工程设计和现场回归记录：
+
+1. `docs/agentic/origin-mcp-multi-client-coordination-design.md`
+2. `docs/agentic/origin-mcp-stale-listener-regression-2026-07-20.md`

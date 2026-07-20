@@ -232,3 +232,26 @@ def test_classify_non_running_states(
 
     assert result["state"] == expected_state
     assert result["exit_code"] == expected_exit
+
+
+def test_classify_stale_listener_from_running_heartbeat() -> None:
+    report = diagnostic_report(
+        bridge_ok=False,
+        status_data={
+            "running": True,
+            "install_phase": "running",
+            "updated_at": "2026-01-01T00:00:00Z",
+            "heartbeat_at": "2026-01-01T00:00:00Z",
+        },
+    )
+
+    result = classify_diagnostics(
+        report,
+        stale_after_seconds=30,
+        now=datetime(2026, 1, 1, 0, 2, tzinfo=timezone.utc),
+    )
+
+    assert result["state"] == "stale_listener"
+    assert result["exit_code"] == EXIT_DEGRADED
+    assert result["heartbeat_stale"] is True
+    assert result["heartbeat_age_seconds"] == 120.0

@@ -202,6 +202,8 @@ def status_diagnostics(status_data: dict[str, Any] | None) -> dict[str, Any]:
         "python_executable": status_data.get("python_executable"),
         "python_version": status_data.get("python_version"),
         "status_updated_at": status_data.get("updated_at"),
+        "heartbeat_at": status_data.get("heartbeat_at"),
+        "bridge_loop_iteration": status_data.get("bridge_loop_iteration"),
     }
 
 
@@ -354,6 +356,7 @@ def classify_diagnostics(
     raw_status = status_file_data.get("data")
     status_data = raw_status if isinstance(raw_status, dict) else {}
     updated_at = _parse_timestamp(status_data.get("updated_at"))
+    heartbeat_at = _parse_timestamp(status_data.get("heartbeat_at")) or updated_at
     current = now or datetime.now(timezone.utc)
     if current.tzinfo is None:
         current = current.replace(tzinfo=timezone.utc)
@@ -363,6 +366,14 @@ def classify_diagnostics(
         else None
     )
     stale = bool(age_seconds is not None and age_seconds > stale_after_seconds)
+    heartbeat_age_seconds = (
+        max(0.0, (current.astimezone(timezone.utc) - heartbeat_at).total_seconds())
+        if heartbeat_at
+        else None
+    )
+    heartbeat_stale = bool(
+        heartbeat_age_seconds is not None and heartbeat_age_seconds > stale_after_seconds
+    )
 
     if bridge.get("ok"):
         origin = report.get("origin")
@@ -370,6 +381,8 @@ def classify_diagnostics(
             state, exit_code = "degraded", EXIT_DEGRADED
         else:
             state, exit_code = "running", EXIT_HEALTHY
+    elif status_data.get("running") is True and heartbeat_stale:
+        state, exit_code = "stale_listener", EXIT_DEGRADED
     elif status_data.get("last_error") or status_data.get("install_phase") == "failed":
         state, exit_code = "failed", EXIT_DEGRADED
     elif stale and status_file_data.get("exists"):
@@ -386,4 +399,8 @@ def classify_diagnostics(
         "exit_code": exit_code,
         "status_age_seconds": round(age_seconds, 1) if age_seconds is not None else None,
         "status_stale": stale,
+        "heartbeat_age_seconds": (
+            round(heartbeat_age_seconds, 1) if heartbeat_age_seconds is not None else None
+        ),
+        "heartbeat_stale": heartbeat_stale,
     }

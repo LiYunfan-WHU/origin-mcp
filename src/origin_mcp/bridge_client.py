@@ -5,6 +5,7 @@ import math
 import os
 import socket
 import threading
+import time
 import uuid
 from dataclasses import dataclass
 from pathlib import Path
@@ -22,6 +23,10 @@ DEFAULT_BRIDGE_PORT = 47631
 # windows. A short timeout makes the client give up on requests the bridge is
 # still executing; see request() for why those must not be retried.
 DEFAULT_BRIDGE_TIMEOUT = 30.0
+_PROCESS_CLIENT_ID = os.environ.get("ORIGIN_MCP_CLIENT_ID") or str(uuid.uuid4())
+_PROCESS_CLIENT_NAME = os.environ.get("ORIGIN_MCP_CLIENT_NAME") or f"origin-mcp:{os.getpid()}"
+_project_lease_lock = threading.Lock()
+_project_lease_credentials: dict[tuple[str, int, str | None, str], tuple[str, int]] = {}
 
 
 def _parse_bridge_port(value: Any, source: str) -> int:
@@ -174,9 +179,16 @@ class OriginBridgeClient:
     embedded cooperative bridge (which services one request per connection).
     """
 
-    def __init__(self, config: OriginBridgeConfig | None = None) -> None:
+    def __init__(
+        self,
+        config: OriginBridgeConfig | None = None,
+        *,
+        client_id: str | None = None,
+        client_name: str | None = None,
+    ) -> None:
         self.config = config or OriginBridgeConfig.from_env()
-        self.client_id = str(uuid.uuid4())
+        self.client_id = client_id or _PROCESS_CLIENT_ID
+        self.client_name = client_name or _PROCESS_CLIENT_NAME
         self._lock = threading.Lock()
         self._socket: socket.socket | None = None
         self._stream: Any = None
@@ -220,23 +232,22 @@ class OriginBridgeClient:
             "origin_bridge_failed",
         }:
             return None
-        snapshot = read_task_snapshot(self.config.task_snapshot_path)
-        if not isinstance(snapshot, dict):
+        try:
+            result = read_bridge_task_snapshot(self.config, method, params)
+        except OriginBridgeError:
             return None
-        tasks = snapshot.get("tasks")
-        if not isinstance(tasks, list):
-            return None
-        if method == "list_tasks":
-            limit = max(1, min(int((params or {}).get("limit", 20)), 100))
-            return {"tasks": [task for task in tasks if isinstance(task, dict)][:limit]}
-        task_id = str((params or {}).get("task_id") or "")
-        task = next(
-            (item for item in tasks if isinstance(item, dict) and item.get("task_id") == task_id),
-            None,
-        )
-        if task is None:
-            return None
-        return {"task": task}
+        return {
+            key: value
+            for key, value in result.items()
+            if key
+            not in {
+                "source",
+                "snapshot_path",
+                "snapshot_generation",
+                "snapshot_updated_at",
+                "snapshot_age_seconds",
+            }
+        }
 
     def _request_once(
         self,
@@ -249,6 +260,7 @@ class OriginBridgeClient:
             "method": method,
             "params": _bridge_json_safe(params or {}),
             "client_id": self.client_id,
+            "client_name": self.client_name,
         }
         if self.config.token:
             payload["token"] = self.config.token
@@ -256,6 +268,10 @@ class OriginBridgeClient:
             payload["generation"] = self.config.generation
         if self.config.lease_id:
             payload["lease_id"] = self.config.lease_id
+        lease_credentials = _get_project_lease_credentials(self.config, self.client_id)
+        if lease_credentials is not None:
+            payload["project_lease_token"] = lease_credentials[0]
+            payload["fencing_token"] = lease_credentials[1]
         encoded = json.dumps(payload, separators=(",", ":")).encode("utf-8") + b"\n"
 
         with self._lock:
@@ -336,7 +352,23 @@ class OriginBridgeClient:
                 str(response.get("error_code") or "origin_bridge_failed"),
             )
         result = response.get("result")
-        return result if isinstance(result, dict) else {"result": result}
+        normalized = result if isinstance(result, dict) else {"result": result}
+        self._capture_project_lease(method, normalized)
+        return normalized
+
+    def _capture_project_lease(self, method: str, result: dict[str, Any]) -> None:
+        if method in {"acquire_project_lease", "renew_project_lease"}:
+            lease = result.get("lease")
+            if not isinstance(lease, dict):
+                return
+            token = lease.get("lease_token")
+            fencing = lease.get("fencing_token")
+            if isinstance(token, str) and token and fencing is not None:
+                _set_project_lease_credentials(self.config, self.client_id, token, int(fencing))
+                lease.pop("lease_token", None)
+                lease["lease_token_configured"] = True
+        elif method == "release_project_lease" and result.get("released"):
+            _clear_project_lease_credentials(self.config, self.client_id)
 
     def close(self) -> None:
         with self._lock:
@@ -441,6 +473,39 @@ def close_shared_bridge_clients(config: OriginBridgeConfig | None = None) -> Non
         client.close()
 
 
+def _project_lease_key(
+    config: OriginBridgeConfig,
+    client_id: str,
+) -> tuple[str, int, str | None, str]:
+    return (config.host, config.port, config.generation, client_id)
+
+
+def _get_project_lease_credentials(
+    config: OriginBridgeConfig,
+    client_id: str,
+) -> tuple[str, int] | None:
+    with _project_lease_lock:
+        return _project_lease_credentials.get(_project_lease_key(config, client_id))
+
+
+def _set_project_lease_credentials(
+    config: OriginBridgeConfig,
+    client_id: str,
+    lease_token: str,
+    fencing_token: int,
+) -> None:
+    with _project_lease_lock:
+        _project_lease_credentials[_project_lease_key(config, client_id)] = (
+            lease_token,
+            fencing_token,
+        )
+
+
+def _clear_project_lease_credentials(config: OriginBridgeConfig, client_id: str) -> None:
+    with _project_lease_lock:
+        _project_lease_credentials.pop(_project_lease_key(config, client_id), None)
+
+
 def request_bridge(
     method: str,
     params: dict[str, Any] | None = None,
@@ -456,6 +521,70 @@ def request_bridge(
     finally:
         if method == "shutdown":
             close_shared_bridge_clients(config)
+
+
+def read_bridge_task_snapshot(
+    config: OriginBridgeConfig,
+    method: str,
+    params: dict[str, Any] | None = None,
+) -> dict[str, Any]:
+    """Read task status directly from disk without opening a bridge socket."""
+
+    if method not in {"task_status", "list_tasks"}:
+        raise OriginBridgeError(
+            f"Task snapshots do not support bridge method: {method}",
+            "invalid_request",
+        )
+    snapshot = read_task_snapshot(config.task_snapshot_path)
+    if not isinstance(snapshot, dict):
+        raise OriginBridgeError(
+            "Origin bridge task snapshot is unavailable.",
+            "bridge_task_snapshot_unavailable",
+        )
+    snapshot_generation = snapshot.get("generation")
+    if (
+        config.generation
+        and snapshot_generation
+        and str(snapshot_generation) != config.generation
+    ):
+        raise OriginBridgeError(
+            "Origin bridge task snapshot belongs to a stale bridge generation.",
+            "origin_bridge_generation_mismatch",
+        )
+    tasks = snapshot.get("tasks")
+    if not isinstance(tasks, list):
+        raise OriginBridgeError(
+            "Origin bridge task snapshot has no valid task list.",
+            "bridge_task_snapshot_invalid",
+        )
+    metadata = {
+        "source": "snapshot",
+        "snapshot_path": str(config.task_snapshot_path) if config.task_snapshot_path else None,
+        "snapshot_generation": snapshot_generation,
+        "snapshot_updated_at": snapshot.get("updated_at"),
+        "snapshot_age_seconds": (
+            max(0.0, time.time() - float(snapshot["updated_at"]))
+            if isinstance(snapshot.get("updated_at"), (int, float))
+            else None
+        ),
+    }
+    if method == "list_tasks":
+        limit = max(1, min(int((params or {}).get("limit", 20)), 100))
+        return {
+            "tasks": [task for task in tasks if isinstance(task, dict)][:limit],
+            **metadata,
+        }
+    task_id = str((params or {}).get("task_id") or "")
+    task = next(
+        (item for item in tasks if isinstance(item, dict) and item.get("task_id") == task_id),
+        None,
+    )
+    if task is None:
+        raise OriginBridgeError(
+            f"Bridge task not found in snapshot: {task_id}",
+            "bridge_task_not_found",
+        )
+    return {"task": task, **metadata}
 
 
 def _bridge_json_safe(value: Any) -> Any:

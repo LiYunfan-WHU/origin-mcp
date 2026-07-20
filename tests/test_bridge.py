@@ -16,6 +16,7 @@ import origin_mcp.diagnostics as diagnostics
 import origin_mcp.logging_config as bridge_logging
 import origin_mcp.server as mcp_server
 import origin_mcp.tools.bridge as bridge_tools
+from origin_mcp._bridge_leases import ProjectLeaseManager
 from origin_mcp.bridge import OriginBridgeServer, OriginEmbeddedBridgeServer
 from origin_mcp.bridge_client import OriginBridgeClient, OriginBridgeConfig, OriginBridgeProxy
 from origin_mcp.errors import OriginBridgeError, OriginOperationError
@@ -1445,3 +1446,123 @@ def test_origin_doctor_log_disabled(
     log_info = result["data"]["log"]
     assert log_info["enabled"] is False
     assert log_info["path"] is None
+
+
+def test_project_write_lease_blocks_other_client_but_allows_reads() -> None:
+    server = OriginBridgeServer(("127.0.0.1", 0), client=FakeOriginClient())
+    thread = threading.Thread(target=server.serve_forever, daemon=True)
+    thread.start()
+    host, port = server.server_address
+    config = OriginBridgeConfig(host=host, port=port, timeout=2.0)
+    codex = OriginBridgeClient(config, client_id="codex", client_name="Codex")
+    claude = OriginBridgeClient(config, client_id="claude", client_name="Claude Code")
+    try:
+        acquired = codex.request("acquire_project_lease", {"ttl_seconds": 120})
+        assert acquired["lease"]["client_id"] == "codex"
+        assert acquired["lease"]["lease_token_configured"] is True
+        assert "lease_token" not in acquired["lease"]
+
+        assert codex.request("run_labtalk", {"script": "type ok;"})["result"] is True
+        with pytest.raises(OriginBridgeError) as excinfo:
+            claude.request("run_labtalk", {"script": "type blocked;"})
+        assert excinfo.value.error_code == "project_lease_conflict"
+
+        assert claude.request("list_project") == {
+            "workbooks": ["Book1"],
+            "graphs": ["Graph1"],
+        }
+        clients = claude.request("list_bridge_clients")["clients"]
+        assert {item["client_id"] for item in clients} >= {"codex", "claude"}
+
+        assert codex.request("release_project_lease")["released"] is True
+        assert claude.request("acquire_project_lease")["lease"]["client_id"] == "claude"
+    finally:
+        server.shutdown()
+        server.server_close()
+        thread.join(timeout=2)
+
+
+def test_queued_write_revalidates_lease_before_origin_execution() -> None:
+    server = OriginEmbeddedBridgeServer(("127.0.0.1", 0), client=FakeOriginClient())
+    host, port = server.server_address
+    config = OriginBridgeConfig(host=host, port=port, timeout=2.0)
+    codex = OriginBridgeClient(config, client_id="codex")
+    claude = OriginBridgeClient(config, client_id="claude")
+
+    def request_once(
+        client: OriginBridgeClient,
+        method: str,
+        params: dict[str, Any] | None = None,
+    ) -> dict[str, Any]:
+        thread = threading.Thread(target=server.handle_request, daemon=True)
+        thread.start()
+        try:
+            return client.request(method, params)
+        finally:
+            thread.join(timeout=2)
+
+    try:
+        request_once(codex, "acquire_project_lease")
+        submitted = request_once(
+            codex,
+            "submit_task",
+            {"method": "run_labtalk", "params": {"script": "type ok;"}},
+        )
+        task_id = submitted["task"]["task_id"]
+        request_once(codex, "release_project_lease")
+        request_once(claude, "acquire_project_lease")
+
+        server.tasks.pump_pending()
+
+        task = server.tasks.status(task_id)["task"]
+        assert task["status"] == "failed"
+        assert task["error"]["error_code"] == "project_lease_conflict"
+        assert server.client.labtalk_calls == 0
+    finally:
+        server.server_close()
+
+
+def test_strict_write_lease_mode_rejects_unleased_writes(
+    monkeypatch: pytest.MonkeyPatch,
+) -> None:
+    monkeypatch.setenv("ORIGIN_MCP_REQUIRE_WRITE_LEASE", "1")
+    server = OriginBridgeServer(("127.0.0.1", 0), client=FakeOriginClient())
+    thread = threading.Thread(target=server.serve_forever, daemon=True)
+    thread.start()
+    host, port = server.server_address
+    client = OriginBridgeClient(
+        OriginBridgeConfig(host=host, port=port, timeout=2.0),
+        client_id="strict-client",
+    )
+    try:
+        with pytest.raises(OriginBridgeError) as excinfo:
+            client.request("run_labtalk", {"script": "type blocked;"})
+        assert excinfo.value.error_code == "project_lease_required"
+        assert client.request("list_project")["workbooks"] == ["Book1"]
+    finally:
+        server.shutdown()
+        server.server_close()
+        thread.join(timeout=2)
+
+
+def test_project_lease_allows_normal_fingerprint_changes_for_same_opju() -> None:
+    leases = ProjectLeaseManager()
+    acquired = leases.acquire(
+        client_id="codex",
+        client_name="Codex",
+        identity={
+            "project_path": r"C:\work\figure.opju",
+            "project_fingerprint": "before-write",
+        },
+    )["lease"]
+
+    leases.authorize_write(
+        client_id="codex",
+        lease_token=acquired["lease_token"],
+        fencing_token=acquired["fencing_token"],
+        identity={
+            "project_path": r"C:\work\figure.opju",
+            "project_fingerprint": "after-write",
+        },
+        strict=True,
+    )

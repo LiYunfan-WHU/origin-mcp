@@ -170,6 +170,44 @@ TASKABLE_METHODS = {
     *ALLOWED_CLIENT_METHODS,
 }
 
+READ_ONLY_CLIENT_METHODS = {
+    "connect",
+    "project_identity",
+    "capabilities",
+    "plot_type_coverage",
+    "default_plot_config",
+    "connector_info",
+    "matrix_info",
+    "read_matrix",
+    "image_info",
+    "read_image",
+    "note_info",
+    "load_note",
+    "list_project_folder",
+    "list_xfunctions",
+    "worksheet_info",
+    "read_worksheet",
+    "get_cell_value",
+    "diagnose_worksheet",
+    "list_project",
+    "list_project_summary",
+    "diagnose_graph",
+    "recommend_chart",
+    "list_graph_templates",
+    "get_graph_info",
+    "get_layer_info",
+    "list_fit_functions",
+    "get_analysis_results",
+    "get_analysis_operation",
+    "inspect_export",
+}
+
+
+def method_requires_write_lease(method: str) -> bool:
+    if method in {"origin_ping", "origin_capabilities"}:
+        return False
+    return method in ALLOWED_CLIENT_METHODS and method not in READ_ONLY_CLIENT_METHODS
+
 _PROJECT_EXPECTATION_KEYS = {
     "expected_project_path": "project_path",
     "expected_project_root": "project_root",

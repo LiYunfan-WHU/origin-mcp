@@ -73,7 +73,15 @@ background threads listening without processing requests on some installations.
 The addon also writes JSON status to `origin-bridge.status.txt` next to
 `addon.py` by default. Set `ORIGIN_MCP_BRIDGE_STATUS` to choose another status
 file location. The status includes the latest message, host, port, package
-source, Python executable/version, and `last_error` when startup fails.
+source, Python executable/version, cooperative-loop heartbeat, and `last_error`
+when startup fails. A live Origin PID or LISTENING socket alone is not treated
+as bridge health. `origin-mcp doctor` reports `stale_listener` when the bridge
+probe fails while the published heartbeat is stale.
+
+Clicking the Start App again can recover a stale listener owned by the same
+Origin process when no task is active. Recovery closes only the stale bridge
+socket. It does not close Origin, switch projects, or save an OPJU. If a task is
+still active, recovery stops and asks the operator to inspect Origin first.
 
 By default the addon attempts to install missing runtime packages into Origin's
 embedded Python. If `originpro`, `pydantic`, `pandas`, `openpyxl`, or `xlrd` is
@@ -160,7 +168,7 @@ the tool modules so new public client calls must be added deliberately. Explicit
 `origin_bridge_*` functions remain available as diagnostics and bridge controls,
 with most of them exposed only in the full tool profile.
 
-The MCP server registers a 25-tool compact profile by default. Select
+The MCP server registers a 31-tool compact profile by default. Select
 `ORIGIN_MCP_TOOL_PROFILE=data`, `plot`, or `analysis` for a focused expanded
 surface, `standard` for the previous curated surface, or `full` for every
 specialized wrapper.
@@ -183,6 +191,42 @@ base instead of duplicated here:
 Use `origin_doctor` first for connection issues. Use compact task tools for
 longer operations; expose the full bridge-specific wrapper set with
 `ORIGIN_MCP_TOOL_PROFILE=full` only when an expert workflow needs it.
+
+## Codex and Claude Code Coordination
+
+Each MCP process has one stable `client_id`, shared by its bridge clients even
+when individual tools use different timeouts. Give each process a readable
+name before starting it:
+
+```powershell
+$env:ORIGIN_MCP_CLIENT_NAME = "codex:figure-2"
+```
+
+Use `claude:<project>:<session>` for Claude Code and
+`codex:<thread-or-project>` for Codex. An explicit `ORIGIN_MCP_CLIENT_ID` is
+also supported for managed launchers; normal users should let origin-mcp
+generate it.
+
+The bridge allows shared read operations and one project writer. Acquire the
+write lease before a mutation batch, renew it during long planning periods,
+then release it after the batch and its save decision:
+
+```text
+origin_bridge_acquire_project_lease(project_path=<active OPJU>, ttl_seconds=120)
+origin_bridge_renew_project_lease(ttl_seconds=120)
+origin_bridge_release_project_lease()
+```
+
+The MCP client retains the secret lease token locally and removes it from tool
+results. Every write carries a fencing token. Queued writes validate ownership
+and project identity again when execution starts, so a task submitted before a
+project or owner change cannot continue silently.
+
+Compatibility mode permits legacy writes while no lease exists. Once a client
+acquires a lease, writes from all other clients are rejected while reads remain
+available. Set `ORIGIN_MCP_REQUIRE_WRITE_LEASE=1` in both MCP launch
+configurations after Codex and Claude Code have adopted the acquire/release
+workflow. Strict mode rejects every unleased write.
 
 ## Background Tasks
 
@@ -220,6 +264,20 @@ requested:
 Use `include_result=false` while polling long-running tasks when the final
 payload may be large. `list_tasks` always returns summaries without task logs or
 results.
+
+If the bridge is busy or its listener is stale, bypass TCP completely:
+
+```json
+{
+  "limit": 10,
+  "snapshot_only": true
+}
+```
+
+`snapshot_only=true` is supported by both `origin_bridge_list_tasks` and
+`origin_bridge_task_status`. It reads the atomic task snapshot directly, checks
+the bridge generation, and reports the snapshot source, path, update time, and
+age. It never opens a bridge socket.
 
 ## Diagnostics
 

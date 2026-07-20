@@ -2,7 +2,11 @@ from __future__ import annotations
 
 from typing import Any
 
-from origin_mcp.bridge_client import request_bridge
+from origin_mcp.bridge_client import (
+    OriginBridgeConfig,
+    read_bridge_task_snapshot,
+    request_bridge,
+)
 from origin_mcp.diagnostics import collect_diagnostics, read_bridge_status
 
 from ._shared import (
@@ -623,9 +627,31 @@ def origin_bridge_task_status(
     port: int | None = None,
     token: str | None = None,
     timeout: float | None = 10.0,
+    snapshot_only: bool = False,
 ) -> dict[str, Any]:
     """Read status, result, or optional recent logs for an Origin bridge background task."""
 
+    if snapshot_only:
+        return _wrap(
+            lambda: _ok(
+                "Read Origin bridge task status snapshot.",
+                **read_bridge_task_snapshot(
+                    OriginBridgeConfig.from_env(
+                        host=host,
+                        port=port,
+                        token=token,
+                        timeout=timeout,
+                    ),
+                    "task_status",
+                    {
+                        "task_id": task_id,
+                        "include_logs": include_logs,
+                        "log_limit": log_limit,
+                        "include_result": include_result,
+                    },
+                ),
+            )
+        )
     return _bridge_call(
         "task_status",
         {
@@ -670,9 +696,26 @@ def origin_bridge_list_tasks(
     port: int | None = None,
     token: str | None = None,
     timeout: float | None = 10.0,
+    snapshot_only: bool = False,
 ) -> dict[str, Any]:
     """List recent Origin bridge background tasks."""
 
+    if snapshot_only:
+        return _wrap(
+            lambda: _ok(
+                "Listed Origin bridge task snapshot.",
+                **read_bridge_task_snapshot(
+                    OriginBridgeConfig.from_env(
+                        host=host,
+                        port=port,
+                        token=token,
+                        timeout=timeout,
+                    ),
+                    "list_tasks",
+                    {"limit": limit},
+                ),
+            )
+        )
     return _bridge_call(
         "list_tasks",
         {"limit": limit},
@@ -681,4 +724,107 @@ def origin_bridge_list_tasks(
         token=token,
         timeout=timeout,
         success="Listed Origin bridge tasks.",
+    )
+
+
+@_mcp_tool()
+def origin_bridge_acquire_project_lease(
+    project_path: str | None = None,
+    ttl_seconds: float = 120.0,
+    host: str | None = None,
+    port: int | None = None,
+    token: str | None = None,
+    timeout: float | None = 2.0,
+) -> dict[str, Any]:
+    """Acquire the exclusive write lease for the active Origin project."""
+
+    return _bridge_call(
+        "acquire_project_lease",
+        {"project_path": project_path, "ttl_seconds": ttl_seconds},
+        host=host,
+        port=port,
+        token=token,
+        timeout=timeout,
+        success="Acquired Origin project write lease.",
+    )
+
+
+@_mcp_tool()
+def origin_bridge_renew_project_lease(
+    ttl_seconds: float = 120.0,
+    host: str | None = None,
+    port: int | None = None,
+    token: str | None = None,
+    timeout: float | None = 2.0,
+) -> dict[str, Any]:
+    """Renew the current MCP client's Origin project write lease."""
+
+    return _bridge_call(
+        "renew_project_lease",
+        {"ttl_seconds": ttl_seconds},
+        host=host,
+        port=port,
+        token=token,
+        timeout=timeout,
+        success="Renewed Origin project write lease.",
+    )
+
+
+@_mcp_tool()
+def origin_bridge_release_project_lease(
+    host: str | None = None,
+    port: int | None = None,
+    token: str | None = None,
+    timeout: float | None = 2.0,
+) -> dict[str, Any]:
+    """Release the current MCP client's Origin project write lease."""
+
+    return _bridge_call(
+        "release_project_lease",
+        {},
+        host=host,
+        port=port,
+        token=token,
+        timeout=timeout,
+        success="Released Origin project write lease.",
+    )
+
+
+@_mcp_tool()
+def origin_bridge_list_project_leases(
+    host: str | None = None,
+    port: int | None = None,
+    token: str | None = None,
+    timeout: float | None = 2.0,
+) -> dict[str, Any]:
+    """List the active project write lease without exposing its secret token."""
+
+    return _bridge_call(
+        "list_project_leases",
+        {},
+        host=host,
+        port=port,
+        token=token,
+        timeout=timeout,
+        success="Listed Origin project write leases.",
+    )
+
+
+@_mcp_tool()
+def origin_bridge_list_clients(
+    host: str | None = None,
+    port: int | None = None,
+    token: str | None = None,
+    timeout: float | None = 2.0,
+) -> dict[str, Any]:
+    """List MCP clients recently seen by the active Origin bridge."""
+
+    return _bridge_call(
+        "list_bridge_clients",
+        {},
+        host=host,
+        port=port,
+        token=token,
+        timeout=timeout,
+        success="Listed Origin bridge clients.",
     )

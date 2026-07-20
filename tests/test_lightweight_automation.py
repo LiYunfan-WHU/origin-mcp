@@ -9,7 +9,11 @@ import pytest
 
 from origin_mcp import _bridge_dispatch
 from origin_mcp._bridge_tasks import BridgeTaskManager
-from origin_mcp.bridge_client import OriginBridgeClient, OriginBridgeConfig
+from origin_mcp.bridge_client import (
+    OriginBridgeClient,
+    OriginBridgeConfig,
+    read_bridge_task_snapshot,
+)
 from origin_mcp.errors import OriginBridgeError, OriginOperationError
 from origin_mcp.origin_client import OriginClient
 
@@ -159,6 +163,47 @@ def test_task_status_falls_back_to_snapshot_when_bridge_times_out(tmp_path: Path
     result = client.request("task_status", {"task_id": "task-1"})
 
     assert result == {"task": {"task_id": "task-1", "status": "running"}}
+
+
+def test_task_snapshot_direct_read_never_opens_bridge_socket(tmp_path: Path) -> None:
+    snapshot_path = tmp_path / "tasks.snapshot.json"
+    snapshot_path.write_text(
+        json.dumps(
+            {
+                "version": 1,
+                "generation": "generation-one",
+                "updated_at": 100.0,
+                "tasks": [{"task_id": "task-1", "status": "completed"}],
+            }
+        ),
+        encoding="utf-8",
+    )
+    config = OriginBridgeConfig(
+        generation="generation-one",
+        task_snapshot_path=snapshot_path,
+    )
+
+    result = read_bridge_task_snapshot(config, "list_tasks", {"limit": 10})
+
+    assert result["source"] == "snapshot"
+    assert result["snapshot_generation"] == "generation-one"
+    assert result["tasks"] == [{"task_id": "task-1", "status": "completed"}]
+
+
+def test_task_snapshot_rejects_stale_generation(tmp_path: Path) -> None:
+    snapshot_path = tmp_path / "tasks.snapshot.json"
+    snapshot_path.write_text(
+        json.dumps({"generation": "old", "tasks": []}),
+        encoding="utf-8",
+    )
+
+    with pytest.raises(OriginBridgeError) as excinfo:
+        read_bridge_task_snapshot(
+            OriginBridgeConfig(generation="current", task_snapshot_path=snapshot_path),
+            "list_tasks",
+        )
+
+    assert excinfo.value.error_code == "origin_bridge_generation_mismatch"
 
 
 def test_project_identity_uses_lightweight_file_metadata(tmp_path: Path) -> None:

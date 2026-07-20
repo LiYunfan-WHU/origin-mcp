@@ -70,6 +70,10 @@ class BridgeTask:
     idempotency_key: str | None = None
     request_fingerprint: str | None = None
     generation: str | None = None
+    client_id: str = "anonymous"
+    project_path: str | None = None
+    lease_token: str | None = field(default=None, repr=False)
+    fencing_token: int | None = None
 
     def as_dict(
         self,
@@ -90,6 +94,9 @@ class BridgeTask:
             "current_step": self.current_step,
             "cancel_requested": self.cancel_requested,
             "generation": self.generation,
+            "client_id": self.client_id,
+            "project_path": self.project_path,
+            "fencing_token": self.fencing_token,
         }
         if include_result:
             if self.result is not None:
@@ -113,6 +120,8 @@ class BridgeTaskManager:
         task_snapshot_path: Path | None = None,
         task_state_max_bytes: int = DEFAULT_TASK_STATE_MAX_BYTES,
         generation: str | None = None,
+        execution_validator: Callable[[BridgeTask], None] | None = None,
+        execution_finalizer: Callable[[BridgeTask], None] | None = None,
     ) -> None:
         self._client = client
         self._max_tasks = max(1, max_tasks)
@@ -122,6 +131,8 @@ class BridgeTaskManager:
         self._active_task_id: str | None = None
         self._idempotency: dict[str, tuple[str, str]] = {}
         self._generation = generation
+        self._execution_validator = execution_validator
+        self._execution_finalizer = execution_finalizer
         self._task_state_path = Path(task_state_path).expanduser() if task_state_path else None
         self._task_snapshot_path = (
             Path(task_snapshot_path).expanduser() if task_snapshot_path else None
@@ -150,6 +161,10 @@ class BridgeTaskManager:
         params: dict[str, Any],
         *,
         idempotency_key: str | None = None,
+        client_id: str = "anonymous",
+        project_path: str | None = None,
+        lease_token: str | None = None,
+        fencing_token: int | None = None,
     ) -> dict[str, Any]:
         if method not in TASKABLE_METHODS:
             raise OriginOperationError(
@@ -164,10 +179,12 @@ class BridgeTaskManager:
                 f"Idempotency key cannot exceed {MAX_IDEMPOTENCY_KEY_LENGTH} characters.",
                 error_code="invalid_request",
             )
+        clean_client_id = str(client_id or "anonymous")
         fingerprint = self._request_fingerprint(method, params)
+        scoped_key = self._idempotency_scope(clean_key, clean_client_id, project_path)
         with self._lock:
-            if clean_key is not None:
-                existing = self._idempotency.get(clean_key)
+            if scoped_key is not None:
+                existing = self._idempotency.get(scoped_key)
                 if existing is not None:
                     existing_fingerprint, existing_task_id = existing
                     if existing_fingerprint != fingerprint:
@@ -181,7 +198,7 @@ class BridgeTaskManager:
                             "task": existing_task.as_dict(include_result=False),
                             "deduplicated": True,
                         }
-                    self._idempotency.pop(clean_key, None)
+                    self._idempotency.pop(scoped_key, None)
             task = BridgeTask(
                 task_id=str(uuid.uuid4()),
                 method=method,
@@ -189,17 +206,21 @@ class BridgeTaskManager:
                 idempotency_key=clean_key,
                 request_fingerprint=fingerprint,
                 generation=self._generation,
+                client_id=clean_client_id,
+                project_path=project_path,
+                lease_token=lease_token,
+                fencing_token=fencing_token,
             )
             self._make_room_locked()
             self._tasks[task.task_id] = task
-            if clean_key is not None:
-                self._idempotency[clean_key] = (fingerprint, task.task_id)
+            if scoped_key is not None:
+                self._idempotency[scoped_key] = (fingerprint, task.task_id)
             try:
                 self._persist_event_locked(task, "accepted", force=True, required=True)
             except OriginOperationError:
                 self._tasks.pop(task.task_id, None)
-                if clean_key is not None:
-                    self._idempotency.pop(clean_key, None)
+                if scoped_key is not None:
+                    self._idempotency.pop(scoped_key, None)
                 raise
             self._write_snapshot_locked(force=True)
         self._queue.put(task.task_id)
@@ -338,6 +359,8 @@ class BridgeTaskManager:
         if task is None:
             return
         try:
+            if self._execution_validator is not None:
+                self._execution_validator(task)
             result = call_origin_method(
                 self._client,
                 task.method,
@@ -348,6 +371,9 @@ class BridgeTaskManager:
             self._finish_task(task_id, error=exc)
         else:
             self._finish_task(task_id, result=result)
+        finally:
+            if self._execution_finalizer is not None:
+                self._execution_finalizer(task)
 
     def _start_task(self, task_id: str) -> BridgeTask | None:
         with self._lock:
@@ -458,7 +484,13 @@ class BridgeTaskManager:
         for task in removable[:overflow]:
             self._tasks.pop(task.task_id, None)
             if task.idempotency_key:
-                self._idempotency.pop(task.idempotency_key, None)
+                scoped_key = self._idempotency_scope(
+                    task.idempotency_key,
+                    task.client_id,
+                    task.project_path,
+                )
+                if scoped_key is not None:
+                    self._idempotency.pop(scoped_key, None)
 
     def _make_room_locked(self) -> None:
         """Make room for one task while keeping the configured hard bound."""
@@ -473,7 +505,13 @@ class BridgeTaskManager:
         if removable is not None:
             self._tasks.pop(removable.task_id, None)
             if removable.idempotency_key:
-                self._idempotency.pop(removable.idempotency_key, None)
+                scoped_key = self._idempotency_scope(
+                    removable.idempotency_key,
+                    removable.client_id,
+                    removable.project_path,
+                )
+                if scoped_key is not None:
+                    self._idempotency.pop(scoped_key, None)
             return
         raise OriginOperationError(
             (
@@ -492,6 +530,16 @@ class BridgeTaskManager:
             default=str,
         ).encode("utf-8")
         return hashlib.sha256(payload).hexdigest()
+
+    @staticmethod
+    def _idempotency_scope(
+        key: str | None,
+        client_id: str,
+        project_path: str | None,
+    ) -> str | None:
+        if key is None:
+            return None
+        return "\0".join((client_id, project_path or "", key))
 
     def _persist_event_locked(
         self,
@@ -540,6 +588,9 @@ class BridgeTaskManager:
                 "idempotency_key": task.idempotency_key,
                 "request_fingerprint": task.request_fingerprint,
                 "generation": task.generation,
+                "client_id": task.client_id,
+                "project_path": task.project_path,
+                "fencing_token": task.fencing_token,
             },
         }
 
@@ -634,6 +685,9 @@ class BridgeTaskManager:
                         generation=data.get("generation"),
                         idempotency_key=data.get("idempotency_key"),
                         request_fingerprint=data.get("request_fingerprint"),
+                        client_id=str(data.get("client_id") or "anonymous"),
+                        project_path=data.get("project_path"),
+                        fencing_token=data.get("fencing_token"),
                     )
                 except (TypeError, ValueError):
                     continue
@@ -651,7 +705,13 @@ class BridgeTaskManager:
                 if field_name in data:
                     setattr(task, field_name, data[field_name])
             if task.idempotency_key and task.request_fingerprint:
-                self._idempotency[task.idempotency_key] = (
+                scoped_key = self._idempotency_scope(
+                    task.idempotency_key,
+                    task.client_id,
+                    task.project_path,
+                )
+                assert scoped_key is not None
+                self._idempotency[scoped_key] = (
                     task.request_fingerprint,
                     task.task_id,
                 )

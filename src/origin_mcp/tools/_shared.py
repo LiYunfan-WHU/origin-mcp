@@ -155,6 +155,11 @@ STANDARD_TOOL_NAMES = frozenset(
         "origin_bridge_task_status",
         "origin_bridge_cancel_task",
         "origin_bridge_list_tasks",
+        "origin_bridge_acquire_project_lease",
+        "origin_bridge_renew_project_lease",
+        "origin_bridge_release_project_lease",
+        "origin_bridge_list_project_leases",
+        "origin_bridge_list_clients",
     }
 )
 COMPACT_TOOL_NAMES = frozenset(
@@ -185,6 +190,11 @@ COMPACT_TOOL_NAMES = frozenset(
         "origin_bridge_task_status",
         "origin_bridge_cancel_task",
         "origin_bridge_list_tasks",
+        "origin_bridge_acquire_project_lease",
+        "origin_bridge_renew_project_lease",
+        "origin_bridge_release_project_lease",
+        "origin_bridge_list_project_leases",
+        "origin_bridge_list_clients",
     }
 )
 DATA_TOOL_NAMES = COMPACT_TOOL_NAMES | frozenset(
@@ -327,6 +337,7 @@ _COMMON_PARAMETER_DESCRIPTIONS = {
     "palette_name": "Optional registered color palette name used by the selected style mode.",
     "params": "Keyword arguments passed to the selected allowlisted bridge method.",
     "path": "Filesystem path consumed or produced by this tool; see the tool description.",
+    "project_path": "Active Origin OPJU path to bind to the project write lease.",
     "ping_origin": "Whether diagnostics should also make a live request to Origin.",
     "port": "Optional Origin bridge TCP port override. Normally omit to use the handshake value.",
     "query": "Keyword query matched against local knowledge titles, summaries, and bodies.",
@@ -347,6 +358,7 @@ _COMMON_PARAMETER_DESCRIPTIONS = {
     "start_col": "Column name or zero-based column index at which writing begins.",
     "start_row": "Zero-based worksheet row at which reading begins.",
     "status_path": "Optional bridge status-file path override used by diagnostics.",
+    "snapshot_only": "Read the local task snapshot without opening a bridge connection.",
     "style_mode": (
         "Graph styling policy: origin_default preserves the Origin template; nature applies "
         "the origin-mcp scientific preset."
@@ -356,6 +368,7 @@ _COMMON_PARAMETER_DESCRIPTIONS = {
         "Optional stable key that makes repeated task submissions return the same task."
     ),
     "timeout": "Bridge request timeout in seconds; null uses the configured default.",
+    "ttl_seconds": "Project write lease lifetime in seconds before renewal is required.",
     "title": "Optional Origin page long name or graph title.",
     "token": "Optional bridge authentication token override. Normally omit to use the handshake.",
     "topic": "Knowledge entry path within the selected collection; omit to list its children.",
@@ -538,7 +551,7 @@ def _project_expectations(
         "expected_project_root": expected_project_root,
         "expected_project_fingerprint": expected_project_fingerprint,
     }
-    return {key: value for key, value in values.items() if value not in {None, ""}}
+    return {key: value for key, value in values.items() if isinstance(value, str) and value}
 
 
 def _error(exc: Exception) -> dict[str, Any]:

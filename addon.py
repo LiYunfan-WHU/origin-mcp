@@ -18,6 +18,8 @@ from typing import Any
 DEFAULT_HOST = "127.0.0.1"
 DEFAULT_PORT = 47631
 DEFAULT_MAX_TASKS = 200
+BRIDGE_HEARTBEAT_INTERVAL_SECONDS = 2.0
+BRIDGE_LOCAL_RECOVERY_AFTER_SECONDS = 10.0
 RUNTIME_PACKAGES = {
     "originpro": "originpro>=1.1",
     "pandas": "pandas>=2.0",
@@ -85,7 +87,7 @@ def _assert_bridge_port_available(host: str, port: int) -> None:
 def _emit(message: str, fields: dict[str, Any] | None = None) -> None:
     _STATUS_STATE.update(
         {
-            "status_version": 1,
+            "status_version": 2,
             "updated_at": time.strftime("%Y-%m-%dT%H:%M:%SZ", time.gmtime()),
             "message": message,
             "python_executable": sys.executable,
@@ -99,10 +101,12 @@ def _emit(message: str, fields: dict[str, Any] | None = None) -> None:
         path = _status_path()
         path.parent.mkdir(parents=True, exist_ok=True)
         _STATUS_STATE["status_path"] = str(path)
-        path.write_text(
+        temporary = path.with_name(f"{path.name}.{os.getpid()}.tmp")
+        temporary.write_text(
             json.dumps(_STATUS_STATE, indent=2, sort_keys=True, default=str) + "\n",
             encoding="utf-8",
         )
+        os.replace(temporary, path)
     except Exception:
         pass
 
@@ -416,6 +420,8 @@ def _pump_windows_messages() -> None:
 
 def _serve_foreground_cooperative(server: Any) -> None:
     server.timeout = 0.05
+    last_heartbeat = 0.0
+    loop_iteration = 0
     while not _bridge_shutdown_requested(server):
         server.handle_request()
         # Run queued async tasks on this (Origin UI) thread. The embedded task
@@ -425,12 +431,29 @@ def _serve_foreground_cooperative(server: Any) -> None:
         if callable(pump):
             pump()
         _pump_windows_messages()
+        loop_iteration += 1
+        now = time.monotonic()
+        if now - last_heartbeat >= BRIDGE_HEARTBEAT_INTERVAL_SECONDS:
+            globals()["_origin_mcp_bridge_heartbeat_monotonic"] = now
+            _emit(
+                "serving requests cooperatively; keep this Python Console running",
+                fields={
+                    "running": True,
+                    "install_phase": "running",
+                    "heartbeat_at": time.strftime("%Y-%m-%dT%H:%M:%SZ", time.gmtime()),
+                    "bridge_loop_iteration": loop_iteration,
+                },
+            )
+            last_heartbeat = now
         time.sleep(0.001)
 
 
 def _serve_background(server: Any) -> None:
     try:
-        server.serve_forever()
+        if callable(getattr(server, "handle_request", None)):
+            _serve_foreground_cooperative(server)
+        else:
+            server.serve_forever()
     finally:
         _finalize_bridge_stopped(server)
 
@@ -458,6 +481,7 @@ def _finalize_bridge_stopped(server: Any) -> None:
     globals()["_origin_mcp_handshake_path"] = None
     globals()["_origin_mcp_bridge_server"] = None
     globals()["_origin_mcp_bridge_thread"] = None
+    globals().pop("_origin_mcp_bridge_heartbeat_monotonic", None)
     _emit("stopped", fields={"running": False})
 
 
@@ -511,12 +535,53 @@ def start_origin_mcp_bridge(
     existing = globals().get("_origin_mcp_bridge_server")
     thread = globals().get("_origin_mcp_bridge_thread")
     if existing is not None and (thread is None or getattr(thread, "is_alive", lambda: False)()):
-        actual_host, actual_port = existing.server_address
-        _notify(
-            "Bridge is already running inside Origin.",
-            fields={"host": actual_host, "port": actual_port},
+        heartbeat = globals().get("_origin_mcp_bridge_heartbeat_monotonic")
+        heartbeat_stale = not isinstance(heartbeat, (int, float)) or (
+            time.monotonic() - heartbeat > BRIDGE_LOCAL_RECOVERY_AFTER_SECONDS
         )
-        return {"running": True, "host": actual_host, "port": actual_port, "already_running": True}
+        task_summary: dict[str, Any] = {}
+        tasks = getattr(existing, "tasks", None)
+        summary = getattr(tasks, "summary", None)
+        if callable(summary):
+            try:
+                task_summary = summary()
+            except Exception:
+                task_summary = {}
+        if heartbeat_stale and task_summary.get("active_task") is None:
+            try:
+                existing.request_shutdown()
+            except Exception:
+                pass
+            _finalize_bridge_stopped(existing)
+            existing = None
+            thread = None
+        elif heartbeat_stale:
+            actual_host, actual_port = existing.server_address
+            _notify(
+                "Bridge heartbeat is stale, but an active task prevents automatic recovery.",
+                fields={
+                    "host": actual_host,
+                    "port": actual_port,
+                    "running": False,
+                    "stale_listener": True,
+                    "active_task": task_summary.get("active_task"),
+                },
+            )
+            raise RuntimeError(
+                "Origin MCP bridge heartbeat is stale while a task is active; recovery refused."
+            )
+        else:
+            actual_host, actual_port = existing.server_address
+            _notify(
+                "Bridge is already running inside Origin.",
+                fields={"host": actual_host, "port": actual_port},
+            )
+            return {
+                "running": True,
+                "host": actual_host,
+                "port": actual_port,
+                "already_running": True,
+            }
 
     _emit(
         "starting inside Origin Python",
@@ -602,6 +667,7 @@ def start_origin_mcp_bridge(
         raise
 
     globals()["_origin_mcp_bridge_server"] = server
+    globals()["_origin_mcp_bridge_heartbeat_monotonic"] = time.monotonic()
 
     actual_host, actual_port = server.server_address
     auth_enabled = bool(token)
@@ -683,6 +749,8 @@ def start_origin_mcp_bridge(
             "handshake_path": str(handshake_path) if handshake_path else None,
             "install_phase": "running",
             "last_successful_start": time.strftime("%Y-%m-%dT%H:%M:%SZ", time.gmtime()),
+            "heartbeat_at": time.strftime("%Y-%m-%dT%H:%M:%SZ", time.gmtime()),
+            "bridge_loop_iteration": 0,
             "last_error": None,
         },
     )
@@ -750,11 +818,33 @@ def origin_mcp_bridge_status() -> dict[str, Any]:
 
     server = globals().get("_origin_mcp_bridge_server")
     thread = globals().get("_origin_mcp_bridge_thread")
-    running = bool(server is not None and (thread is None or thread.is_alive()))
+    heartbeat = globals().get("_origin_mcp_bridge_heartbeat_monotonic")
+    heartbeat_age = (
+        max(0.0, time.monotonic() - heartbeat)
+        if isinstance(heartbeat, (int, float))
+        else None
+    )
+    heartbeat_stale = bool(
+        heartbeat_age is None or heartbeat_age > BRIDGE_LOCAL_RECOVERY_AFTER_SECONDS
+    )
+    running = bool(
+        server is not None
+        and (thread is None or thread.is_alive())
+        and not heartbeat_stale
+    )
     if not running:
-        return {"running": False}
+        return {
+            "running": False,
+            "stale_listener": server is not None and heartbeat_stale,
+            "heartbeat_age_seconds": heartbeat_age,
+        }
     actual_host, actual_port = server.server_address
-    return {"running": True, "host": actual_host, "port": actual_port}
+    return {
+        "running": True,
+        "host": actual_host,
+        "port": actual_port,
+        "heartbeat_age_seconds": heartbeat_age,
+    }
 
 
 _register_control_module_alias()

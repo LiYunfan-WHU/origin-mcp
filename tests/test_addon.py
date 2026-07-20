@@ -266,6 +266,67 @@ def test_start_records_runtime_probe_before_import_fail(monkeypatch) -> None:
     assert starting[1]["install_phase"] == "initializing"
 
 
+def test_start_recovers_stale_local_listener_without_active_task(monkeypatch) -> None:
+    addon = load_addon_module()
+
+    class Tasks:
+        @staticmethod
+        def summary() -> dict:
+            return {"active_task": None}
+
+    class Existing:
+        server_address = ("127.0.0.1", 47631)
+        tasks = Tasks()
+
+        def request_shutdown(self) -> None:
+            pass
+
+    existing = Existing()
+    finalized: list[object] = []
+    addon._origin_mcp_bridge_server = existing
+    addon._origin_mcp_bridge_thread = None
+    addon._origin_mcp_bridge_heartbeat_monotonic = (
+        addon.time.monotonic() - addon.BRIDGE_LOCAL_RECOVERY_AFTER_SECONDS - 1
+    )
+    monkeypatch.setattr(addon, "_finalize_bridge_stopped", finalized.append)
+    monkeypatch.setattr(addon, "_emit", lambda *_args, **_kwargs: None)
+    monkeypatch.setattr(addon, "_notify", lambda *_args, **_kwargs: None)
+    monkeypatch.setattr(addon, "_assert_bridge_port_available", lambda *_args: None)
+    monkeypatch.setattr(
+        addon,
+        "_ensure_origin_mcp_importable",
+        lambda *_args, **_kwargs: (_ for _ in ()).throw(RuntimeError("stop after recovery")),
+    )
+
+    with pytest.raises(RuntimeError, match="stop after recovery"):
+        addon.start_origin_mcp_bridge()
+
+    assert finalized == [existing]
+
+
+def test_start_refuses_stale_listener_recovery_with_active_task(monkeypatch) -> None:
+    addon = load_addon_module()
+
+    class Tasks:
+        @staticmethod
+        def summary() -> dict:
+            return {"active_task": {"task_id": "task-1"}}
+
+    class Existing:
+        server_address = ("127.0.0.1", 47631)
+        tasks = Tasks()
+
+    addon._origin_mcp_bridge_server = Existing()
+    addon._origin_mcp_bridge_thread = None
+    addon._origin_mcp_bridge_heartbeat_monotonic = (
+        addon.time.monotonic() - addon.BRIDGE_LOCAL_RECOVERY_AFTER_SECONDS - 1
+    )
+    monkeypatch.setattr(addon, "_notify", lambda *_args, **_kwargs: None)
+
+    with pytest.raises(RuntimeError, match="task is active"):
+        addon.start_origin_mcp_bridge()
+
+
 def test_start_records_successful_start_diagnostics(monkeypatch) -> None:
     addon = load_addon_module()
     emitted: list[tuple[str, dict | None]] = []

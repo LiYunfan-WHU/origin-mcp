@@ -77,6 +77,41 @@ _BRIDGE_GUIDANCE: dict[str, RecoveryGuidance] = {
             "If it finished or expired, resubmit only when the operation is safe to repeat.",
         ),
     ),
+    "bridge_task_snapshot_unavailable": RecoveryGuidance(
+        True,
+        (
+            "Confirm the active handshake publishes a task snapshot path.",
+            "Restart the bridge once if no task snapshot has ever been written.",
+        ),
+    ),
+    "project_lease_required": RecoveryGuidance(
+        True,
+        (
+            "Acquire the active project's write lease before submitting a write operation.",
+            "Confirm the project identity before acquiring the lease.",
+        ),
+    ),
+    "project_lease_conflict": RecoveryGuidance(
+        True,
+        (
+            "Wait for the current client to finish and release its project write lease.",
+            "Continue with read-only or offline work while another client owns the lease.",
+        ),
+    ),
+    "project_lease_expired": RecoveryGuidance(
+        True,
+        (
+            "Check the active project identity, then acquire a new project write lease.",
+            "Do not retry an ambiguous write until its task status is known.",
+        ),
+    ),
+    "project_lease_stale": RecoveryGuidance(
+        True,
+        (
+            "Stop writes and refresh the active project identity and bridge generation.",
+            "Acquire a new lease only after confirming the intended OPJU remains active.",
+        ),
+    ),
 }
 
 _REQUEST_GUIDANCE: dict[str, RecoveryGuidance] = {

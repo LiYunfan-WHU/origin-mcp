@@ -266,6 +266,14 @@ def test_handshake_managed_client_refreshes_rotated_token(
         thread.join(timeout=2)
 
 
-def test_bridge_clients_have_distinct_client_ids() -> None:
+def test_bridge_clients_share_process_client_id_by_default() -> None:
     config = OriginBridgeConfig()
-    assert OriginBridgeClient(config).client_id != OriginBridgeClient(config).client_id
+    assert OriginBridgeClient(config).client_id == OriginBridgeClient(config).client_id
+
+
+def test_bridge_clients_allow_explicit_distinct_client_ids() -> None:
+    config = OriginBridgeConfig()
+    assert OriginBridgeClient(config, client_id="codex").client_id != OriginBridgeClient(
+        config,
+        client_id="claude",
+    ).client_id

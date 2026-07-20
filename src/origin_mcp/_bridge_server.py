@@ -18,7 +18,13 @@ from pathlib import Path
 from typing import TYPE_CHECKING, Any
 
 from . import __version__
-from ._bridge_dispatch import TASKABLE_METHODS, call_client_method, call_origin_method
+from ._bridge_dispatch import (
+    TASKABLE_METHODS,
+    call_client_method,
+    call_origin_method,
+    method_requires_write_lease,
+)
+from ._bridge_leases import ProjectLeaseManager
 from ._bridge_protocol import error_code, json_safe, serialize_bridge_value
 from ._bridge_tasks import (
     DEFAULT_MAX_TASKS,
@@ -187,6 +193,10 @@ class _OriginBridgeServerState(_StateBase):
         self.origin_pid = os.getpid() if origin_pid is None else int(origin_pid)
         self.client = client or OriginClient()
         self.client._bridge_generation = generation  # type: ignore[attr-defined]
+        self.project_leases = ProjectLeaseManager()
+        self.require_write_lease = os.environ.get(
+            "ORIGIN_MCP_REQUIRE_WRITE_LEASE", ""
+        ).strip().lower() in {"1", "true", "yes", "on"}
         self.tasks = BridgeTaskManager(
             self.client,
             max_tasks=max_tasks,
@@ -194,6 +204,8 @@ class _OriginBridgeServerState(_StateBase):
             task_state_path=task_state_path,
             task_snapshot_path=task_snapshot_path,
             generation=generation,
+            execution_validator=self._validate_task_lease,
+            execution_finalizer=self._finalize_task_lease,
         )
         self.max_tasks = max(1, max_tasks)
         self.shutdown_requested = threading.Event()
@@ -201,9 +213,11 @@ class _OriginBridgeServerState(_StateBase):
         self._project_identity_cache: dict[str, Any] | None = None
         self._project_identity_cached_at = 0.0
 
-    def project_identity(self) -> dict[str, Any]:
+    def project_identity(self, *, force_refresh: bool = False) -> dict[str, Any]:
         now = time.monotonic()
         if (
+            not force_refresh
+            and
             self._project_identity_cache is not None
             and now - self._project_identity_cached_at < PROJECT_IDENTITY_CACHE_SECONDS
         ):
@@ -235,6 +249,21 @@ class _OriginBridgeServerState(_StateBase):
         self._project_identity_cache = result
         self._project_identity_cached_at = now
         return result
+
+    def _validate_task_lease(self, task: Any) -> None:
+        if not method_requires_write_lease(task.method):
+            return
+        self.project_leases.authorize_write(
+            client_id=task.client_id,
+            lease_token=task.lease_token,
+            fencing_token=task.fencing_token,
+            identity=self.project_identity(force_refresh=True),
+            strict=self.require_write_lease,
+            active_task=task.task_id,
+        )
+
+    def _finalize_task_lease(self, task: Any) -> None:
+        self.project_leases.clear_active_task(task.task_id)
 
     def server_bind(self) -> None:
         if os.name == "nt" and hasattr(socket, "SO_EXCLUSIVEADDRUSE"):
@@ -433,10 +462,54 @@ class OriginBridgeHandler(socketserver.StreamRequestHandler):
             raise OriginOperationError("Bridge request method is required.")
         if not isinstance(params, dict):
             raise OriginOperationError("Bridge request params must be a JSON object.")
-        result = self._call(method, params)
+        client_id = str(request.get("client_id") or "anonymous")
+        client_name_value = request.get("client_name")
+        client_name = str(client_name_value) if client_name_value else None
+        self.server.project_leases.register_client(client_id, client_name)
+        result = self._call(
+            method,
+            params,
+            client_id=client_id,
+            client_name=client_name,
+            lease_token=request.get("project_lease_token"),
+            fencing_token=request.get("fencing_token"),
+        )
         return {"id": request_id, "ok": True, "result": json_safe(result)}
 
-    def _call(self, method: str, params: dict[str, Any]) -> dict[str, Any]:
+    def _call(
+        self,
+        method: str,
+        params: dict[str, Any],
+        *,
+        client_id: str,
+        client_name: str | None,
+        lease_token: Any,
+        fencing_token: Any,
+    ) -> dict[str, Any]:
+        parsed_fencing = int(fencing_token) if fencing_token is not None else None
+        if method == "acquire_project_lease":
+            return self.server.project_leases.acquire(
+                client_id=client_id,
+                client_name=client_name,
+                identity=self.server.project_identity(force_refresh=True),
+                project_path=params.get("project_path"),
+                ttl_seconds=float(params.get("ttl_seconds", 120.0)),
+            )
+        if method == "renew_project_lease":
+            return self.server.project_leases.renew(
+                client_id=client_id,
+                lease_token=str(params.get("lease_token") or lease_token or ""),
+                ttl_seconds=float(params.get("ttl_seconds", 120.0)),
+            )
+        if method == "release_project_lease":
+            return self.server.project_leases.release(
+                client_id=client_id,
+                lease_token=str(params.get("lease_token") or lease_token or ""),
+            )
+        if method == "list_project_leases":
+            return self.server.project_leases.list_leases()
+        if method == "list_bridge_clients":
+            return self.server.project_leases.list_clients()
         if method == "ping":
             project = self.server.project_identity()
             return {
@@ -450,16 +523,31 @@ class OriginBridgeHandler(socketserver.StreamRequestHandler):
                 "runtime": python_runtime_profile().as_dict(),
                 "taskable_methods": sorted(TASKABLE_METHODS),
                 "max_tasks": self.server.max_tasks,
+                "require_write_lease": self.server.require_write_lease,
+                **self.server.project_leases.list_leases(),
             }
         if method == "submit_task":
             task_method = str(params.get("method") or "")
             task_params = params.get("params") or {}
             if not isinstance(task_params, dict):
                 raise OriginOperationError("Bridge task params must be a JSON object.")
+            identity = self.server.project_identity(force_refresh=True)
+            if method_requires_write_lease(task_method):
+                self.server.project_leases.authorize_write(
+                    client_id=client_id,
+                    lease_token=str(lease_token) if lease_token else None,
+                    fencing_token=parsed_fencing,
+                    identity=identity,
+                    strict=self.server.require_write_lease,
+                )
             return self.server.tasks.submit(
                 task_method,
                 task_params,
                 idempotency_key=params.get("idempotency_key"),
+                client_id=client_id,
+                project_path=identity.get("project_path"),
+                lease_token=str(lease_token) if lease_token else None,
+                fencing_token=parsed_fencing,
             )
         if method == "task_status":
             return self.server.tasks.status(
@@ -480,10 +568,37 @@ class OriginBridgeHandler(socketserver.StreamRequestHandler):
             kwargs = params.get("kwargs") or {}
             if not isinstance(args, list) or not isinstance(kwargs, dict):
                 raise OriginOperationError("Bridge client call args/kwargs are invalid.")
+            if method_requires_write_lease(client_method):
+                self.server.project_leases.authorize_write(
+                    client_id=client_id,
+                    lease_token=str(lease_token) if lease_token else None,
+                    fencing_token=parsed_fencing,
+                    identity=self.server.project_identity(force_refresh=True),
+                    strict=self.server.require_write_lease,
+                )
             value = call_client_method(self.server.client, client_method, args, kwargs)
+            if client_method in {"open_project", "new_project"}:
+                self.server.project_leases.rebind_owner(
+                    client_id,
+                    self.server.project_identity(force_refresh=True),
+                )
             return {"value": serialize_bridge_value(value)}
         if method in TASKABLE_METHODS:
-            return call_origin_method(self.server.client, method, params)
+            if method_requires_write_lease(method):
+                self.server.project_leases.authorize_write(
+                    client_id=client_id,
+                    lease_token=str(lease_token) if lease_token else None,
+                    fencing_token=parsed_fencing,
+                    identity=self.server.project_identity(force_refresh=True),
+                    strict=self.server.require_write_lease,
+                )
+            result = call_origin_method(self.server.client, method, params)
+            if method in {"open_project", "new_project"}:
+                self.server.project_leases.rebind_owner(
+                    client_id,
+                    self.server.project_identity(force_refresh=True),
+                )
+            return result
         raise OriginOperationError(
             f"Unsupported bridge method: {method}",
             error_code="unsupported_bridge_method",

@@ -221,7 +221,7 @@ def test_analysis_profile_includes_analysis_wrappers() -> None:
 def test_compact_profile_stays_bounded() -> None:
     names = {tool.name for tool in asyncio.run(server.mcp.list_tools())}
 
-    assert len(names) == 26
+    assert len(names) == 31
     assert "origin_plot" in names
     assert "origin_run_analysis" in names
     assert "origin_plot_line" not in names
